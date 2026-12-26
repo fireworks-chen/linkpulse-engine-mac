@@ -73,6 +73,43 @@ namespace nvhttp {
   constexpr auto PAIRING_SESSION_TIMEOUT = std::chrono::minutes {5};
 
   /**
+   * @brief Lifetime of a single-use Apollo-compatible OTP pairing ticket (180 seconds).
+   */
+  constexpr auto OTP_EXPIRE_DURATION = std::chrono::seconds {180};
+
+  // LinkPulse / Apollo permission bitmask constants (aligned with plan_00 section 4.3).
+  constexpr std::uint32_t PERM_CONTROLLER = 1u << 8;
+  constexpr std::uint32_t PERM_TOUCH = 1u << 9;
+  constexpr std::uint32_t PERM_PEN = 1u << 10;
+  constexpr std::uint32_t PERM_MOUSE = 1u << 11;
+  constexpr std::uint32_t PERM_KBD = 1u << 12;
+  constexpr std::uint32_t PERM_CLIPBOARD_SET = 1u << 16;
+  constexpr std::uint32_t PERM_CLIPBOARD_READ = 1u << 17;
+  constexpr std::uint32_t PERM_FILE_UPLOAD = 1u << 18;
+  constexpr std::uint32_t PERM_FILE_DOWNLOAD = 1u << 19;
+  constexpr std::uint32_t PERM_SERVER_CMD = 1u << 20;
+  constexpr std::uint32_t PERM_LIST = 1u << 24;
+  constexpr std::uint32_t PERM_VIEW = 1u << 25;
+  constexpr std::uint32_t PERM_LAUNCH = 1u << 26;
+  constexpr std::uint32_t PERM_INPUT_MASK = PERM_CONTROLLER | PERM_TOUCH | PERM_PEN | PERM_MOUSE | PERM_KBD;
+  constexpr std::uint32_t PERM_VIEW_ONLY = PERM_LIST | PERM_VIEW | PERM_LAUNCH;
+  constexpr std::uint32_t PERM_FULL_CONTROL =
+    PERM_INPUT_MASK |
+    PERM_CLIPBOARD_SET | PERM_CLIPBOARD_READ |
+    PERM_FILE_UPLOAD | PERM_FILE_DOWNLOAD | PERM_SERVER_CMD |
+    PERM_VIEW_ONLY;
+
+  /**
+   * @brief Single-use OTP pairing ticket returned by request_otp().
+   */
+  struct otp_ticket_t {
+    std::string pin;
+    std::string passphrase;
+    std::string client_name;
+    int expires_in_sec = 180;
+  };
+
+  /**
    * @brief Start the nvhttp server.
    * @examples
    * nvhttp::start();
@@ -163,6 +200,7 @@ namespace nvhttp {
      */
     PAIR_PHASE last_phase = PAIR_PHASE::NONE;
     bool failed = false;  ///< Whether protocol validation failed and the session must be removed.
+    std::uint32_t pending_perm = PERM_FULL_CONTROL;  ///< Permission bits assigned when pairing completes.
   };
 
   /**
@@ -336,6 +374,36 @@ namespace nvhttp {
    * @examples_end
    */
   bool pin(std::string_view pairing_id, const std::string &pin, std::string name);
+
+  /**
+   * @brief Issue a 180-second single-use Apollo-compatible OTP pairing ticket (restart-free).
+   *
+   * @param passphrase Passphrase (>= 4 chars; auto-generated if empty).
+   * @param device_name Friendly client name to record upon successful OTP pairing.
+   * @param perm Permission bits to assign to the newly paired client.
+   * @return Issued OTP ticket, or empty pin on invalid passphrase.
+   */
+  otp_ticket_t request_otp(std::string passphrase, std::string device_name, std::uint32_t perm = PERM_FULL_CONTROL);
+
+  /**
+   * @brief Update permission bits, virtual display preference, and enabled state for a paired client.
+   *
+   * Also updates live input gating immediately for any active session of that client.
+   *
+   * @param uuid Paired client UUID.
+   * @param perm Optional new permission bitmask.
+   * @param always_vdisp Optional always_use_virtual_display flag.
+   * @param enabled Optional enabled flag.
+   * @param out_client Optional JSON snapshot of the updated client record.
+   * @return True when the client was found and updated.
+   */
+  bool update_client_permission(
+    std::string_view uuid,
+    std::optional<std::uint32_t> perm,
+    std::optional<bool> always_vdisp,
+    std::optional<bool> enabled,
+    nlohmann::json *out_client = nullptr
+  );
 
   /**
    * @brief Remove single client.

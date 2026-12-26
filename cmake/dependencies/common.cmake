@@ -106,7 +106,6 @@ endif()
 include("${CMAKE_MODULE_PATH}/dependencies/nlohmann_json.cmake")
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-pkg_check_modules(CURL REQUIRED libcurl)
 
 # miniupnp
 if(SUNSHINE_ENABLE_UPNP)

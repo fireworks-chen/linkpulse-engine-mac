@@ -171,7 +171,12 @@ namespace logging {
     sink = boost::make_shared<text_sink>();
 
 #ifndef SUNSHINE_TESTS
+  #ifdef __APPLE__
+    // Keep stdout clean and line-pure for the LINKPULSE_CORE_READY handshake protocol.
+    boost::shared_ptr<std::ostream> stream {&std::cerr, boost::null_deleter()};
+  #else
     boost::shared_ptr<std::ostream> stream {&std::cout, boost::null_deleter()};
+  #endif
     sink->locked_backend()->add_stream(stream);
 #endif
 

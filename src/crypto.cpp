@@ -415,6 +415,39 @@ namespace crypto {
     };
   }
 
+  std::string spki_sha256_id(const std::string_view &cert_pem) {
+    auto cert = x509(cert_pem);
+    if (!cert) {
+      return {};
+    }
+
+    const X509_PUBKEY *pubkey = X509_get_X509_PUBKEY(cert.get());
+    if (!pubkey) {
+      return {};
+    }
+
+    unsigned char *der = nullptr;
+    const int der_len = i2d_X509_PUBKEY(pubkey, &der);
+    if (der_len <= 0 || !der) {
+      return {};
+    }
+
+    auto der_guard = util::fail_guard([der]() {
+      OPENSSL_free(der);
+    });
+
+    const auto digest = hash(std::string_view {reinterpret_cast<const char *>(der), static_cast<std::size_t>(der_len)});
+    static constexpr char hex_digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(5 + digest.size() * 2);
+    out.append("spki-");
+    for (const auto byte : digest) {
+      out.push_back(hex_digits[(byte >> 4) & 0x0F]);
+      out.push_back(hex_digits[byte & 0x0F]);
+    }
+    return out;
+  }
+
   /**
    * @brief Generate cryptographically secure random bytes.
    */

@@ -158,6 +158,14 @@ namespace crypto {
   std::string_view signature(const x509_t &x);
 
   /**
+   * @brief Compute the LinkPulse SPKI SHA-256 fingerprint ("spki-<64_lowercase_hex>") of a PEM certificate.
+   *
+   * @param cert_pem PEM-encoded X.509 certificate.
+   * @return SPKI fingerprint string, or empty string if certificate parsing fails.
+   */
+  std::string spki_sha256_id(const std::string_view &cert_pem);
+
+  /**
    * @brief Generate cryptographically secure random bytes.
    *
    * @param bytes Number of random bytes to generate.

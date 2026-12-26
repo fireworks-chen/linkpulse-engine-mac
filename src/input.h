@@ -89,6 +89,31 @@ namespace input {
    */
   std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id);
 
+  /**
+   * @brief Query whether global view-only input gating is currently enforced.
+   */
+  bool is_view_only_enforced() noexcept;
+
+  /**
+   * @brief Dynamically toggle global view-only input gating without interrupting active streams.
+   *
+   * Entering view-only releases any currently held keys and mouse buttons immediately.
+   */
+  void set_view_only_enforced(bool enforced);
+
+  /**
+   * @brief Update per-client input permission dynamically for active and future streams.
+   *
+   * @param session_id Client certificate PEM (or unique_id) matching input::alloc's session_id.
+   * @param allowed Whether keyboard/mouse/touch/pen/controller input is allowed for this client.
+   */
+  void set_client_input_allowed(std::string_view session_id, bool allowed);
+
+  /**
+   * @brief Query whether a paired client is currently allowed to inject input.
+   */
+  bool is_client_input_allowed(std::string_view session_id);
+
 #ifdef SUNSHINE_TESTS
   namespace testing {
     /**

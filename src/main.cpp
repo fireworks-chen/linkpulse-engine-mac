@@ -465,6 +465,13 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
+#ifdef __APPLE__
+  if (const char *core_token = std::getenv("LINKPULSE_CORE_TOKEN"); core_token == nullptr || core_token[0] == '\0') {
+    BOOST_LOG(fatal) << "Missing required LINKPULSE_CORE_TOKEN environment variable; refusing to start."sv;
+    return 2;
+  }
+#endif
+
   std::unique_ptr<platf::deinit_t> mDNS;
   auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {
     mDNS = platf::publish::start();

@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -30,6 +31,7 @@
 #include "file_handler.h"
 #include "globals.h"
 #include "httpcommon.h"
+#include "input.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
@@ -37,7 +39,9 @@
 #include "process.h"
 #include "rtsp.h"
 #include "string_hash.h"
-#include "system_tray.h"
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+  #include "system_tray.h"
+#endif
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
@@ -185,7 +189,35 @@ namespace nvhttp {
     std::string uuid;  ///< Persistent Moonlight client UUID associated with the certificate.
     std::string cert;  ///< Certificate PEM string or path.
     bool enabled = true;  ///< Whether this persisted client entry may connect.
+    std::uint32_t perm = PERM_FULL_CONTROL;  ///< LinkPulse / Apollo permission bitmask.
+    bool always_use_virtual_display = false;  ///< Stored preference for virtual display mode.
   };
+
+  struct otp_state_t {
+    std::mutex mutex;
+    std::string pin;
+    std::string passphrase;
+    std::string device_name;
+    std::uint32_t perm = PERM_FULL_CONTROL;
+    std::chrono::steady_clock::time_point created_at {};
+  };
+
+  otp_state_t &otp_state() {
+    static otp_state_t state;
+    return state;
+  }
+
+  bool ascii_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   /**
    * @brief Persisted pairing data for one Moonlight client.
@@ -291,6 +323,8 @@ namespace nvhttp {
       named_cert_node.put("cert"s, named_cert.cert);
       named_cert_node.put("uuid"s, named_cert.uuid);
       named_cert_node.put("enabled"s, named_cert.enabled);
+      named_cert_node.put("perm"s, named_cert.perm);
+      named_cert_node.put("always_use_virtual_display"s, named_cert.always_use_virtual_display);
       named_cert_nodes.push_back(std::make_pair(""s, named_cert_node));
     }
     root.add_child("root.named_devices"s, named_cert_nodes);
@@ -427,6 +461,8 @@ namespace nvhttp {
         named_cert.cert = el.get_child("cert").get_value<std::string>();
         named_cert.uuid = el.get_child("uuid").get_value<std::string>();
         named_cert.enabled = el.get<bool>("enabled", true);
+        named_cert.perm = el.get<std::uint32_t>("perm", PERM_FULL_CONTROL);
+        named_cert.always_use_virtual_display = el.get<bool>("always_use_virtual_display", false);
         client.named_devices.emplace_back(named_cert);
       }
     }
@@ -438,9 +474,14 @@ namespace nvhttp {
       }
     }
 
-    std::lock_guard lock {client_auth_mutex()};
-    client_root = std::move(client);
-    rebuild_client_cert_chain();
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      client_root = std::move(client);
+      rebuild_client_cert_chain();
+      for (const auto &named_cert : client_root.named_devices) {
+        input::set_client_input_allowed(named_cert.cert, (named_cert.perm & PERM_INPUT_MASK) != 0);
+      }
+    }
   }
 
   /**
@@ -452,7 +493,7 @@ namespace nvhttp {
    * @param cert Certificate data or object used by the operation.
    * @return Persistent UUID for the added client, or an empty string when the certificate is invalid.
    */
-  std::string add_authorized_client(const std::string &name, std::string &&cert) {
+  std::string add_authorized_client(const std::string &name, std::string &&cert, const std::uint32_t perm = PERM_FULL_CONTROL) {
     auto certificate = crypto::x509(cert);
     if (!certificate) {
       return {};
@@ -462,19 +503,26 @@ namespace nvhttp {
     named_cert.name = name;
     named_cert.cert = crypto::pem(certificate);
     named_cert.uuid = uuid_util::uuid_t::generate().string();
+    named_cert.perm = perm;
+    named_cert.always_use_virtual_display = false;
     const auto uuid = named_cert.uuid;
+    const auto canonical_cert = named_cert.cert;
 
-    std::lock_guard lock {client_auth_mutex()};
-    std::erase_if(client_root.named_devices, [&certificate](const named_cert_t &existing_client) {
-      auto existing_certificate = crypto::x509(existing_client.cert);
-      return existing_certificate && X509_cmp(existing_certificate.get(), certificate.get()) == 0;
-    });
-    client_root.named_devices.emplace_back(std::move(named_cert));
-    rebuild_client_cert_chain();
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      std::erase_if(client_root.named_devices, [&certificate](const named_cert_t &existing_client) {
+        auto existing_certificate = crypto::x509(existing_client.cert);
+        return existing_certificate && X509_cmp(existing_certificate.get(), certificate.get()) == 0;
+      });
+      client_root.named_devices.emplace_back(std::move(named_cert));
+      rebuild_client_cert_chain();
 
-    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-      save_state();
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
     }
+
+    input::set_client_input_allowed(canonical_cert, (perm & PERM_INPUT_MASK) != 0);
     return uuid;
   }
 
@@ -910,7 +958,7 @@ namespace nvhttp {
     bool paired = false;
     if (same_hash && verify) {
       // The client is now successfully paired and will be authorized to connect
-      paired = !add_authorized_client(client.name, std::move(client.cert)).empty();
+      paired = !add_authorized_client(client.name, std::move(client.cert), sess.pending_perm).empty();
     }
 
     tree.put("root.paired", paired ? 1 : 0);
@@ -1047,6 +1095,77 @@ namespace nvhttp {
       default:
         // All enumerators are handled above; any other value cannot occur.
         std::unreachable();
+    }
+
+    // Apollo-compatible single-use OTP pairing (180s TTL, zero restart, zero manual PIN dialog).
+    if (const auto otp_it = args.find("otpauth"); otp_it != std::end(args)) {
+      std::string matched_pin;
+      std::string matched_device_name;
+      std::uint32_t matched_perm = PERM_FULL_CONTROL;
+      bool otp_available = false;
+      bool otp_matched = false;
+      const auto salt = get_arg(args, "salt");
+
+      {
+        auto &otp = otp_state();
+        std::lock_guard otp_lock {otp.mutex};
+        const auto now = std::chrono::steady_clock::now();
+        if (otp.pin.empty() || (now - otp.created_at > OTP_EXPIRE_DURATION)) {
+          otp.pin.clear();
+          otp.passphrase.clear();
+          otp.device_name.clear();
+        } else {
+          otp_available = true;
+          const auto expected = util::hex(crypto::hash(otp.pin + salt + otp.passphrase), true);
+          if (ascii_iequals(expected.to_string_view(), otp_it->second)) {
+            otp_matched = true;
+            matched_pin = otp.pin;
+            matched_device_name = otp.device_name;
+            matched_perm = otp.perm;
+            otp.pin.clear();
+            otp.passphrase.clear();
+            otp.device_name.clear();
+          }
+        }
+      }
+
+      std::scoped_lock lock {map_id_sess_mutex()};
+      const auto sess_it = map_id_sess.find(unique_id);
+      if (sess_it == map_id_sess.end() || sess_it->second.async_insert_pin.id != pairing_id) {
+        tree.put("root.paired", 0);
+        tree.put("root.<xmlattr>.status_code", 408);
+        tree.put("root.<xmlattr>.status_message", "Pairing session expired");
+        return false;
+      }
+
+      // Response will be written synchronously by pair()'s fail_guard.
+      sess_it->second.async_insert_pin.response = std::monostate {};
+
+      if (!otp_available) {
+        map_id_sess.erase(sess_it);
+        tree.put("root.paired", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "OTP auth not available.");
+        return false;
+      }
+
+      if (otp_matched) {
+        if (!matched_device_name.empty()) {
+          sess_it->second.client.name = std::move(matched_device_name);
+        } else if (!sess_it->second.async_insert_pin.device_name.empty()) {
+          sess_it->second.client.name = sess_it->second.async_insert_pin.device_name;
+        }
+        sess_it->second.pending_perm = matched_perm;
+        getservercert(sess_it->second, tree, matched_pin);
+      } else {
+        // Match Apollo's anti-oracle behavior: proceed with random key so invalid OTP fails on challenge.
+        getservercert(sess_it->second, tree, crypto::rand(16));
+      }
+
+      if (sess_it->second.failed) {
+        map_id_sess.erase(sess_it);
+      }
+      return false;
     }
 
     if (!pin_stdin) {
@@ -1283,8 +1402,20 @@ namespace nvhttp {
     // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
       tree.put("root.mac", platf::get_mac_address(net::addr_to_normalized_string(local_endpoint.address())));
+      std::uint32_t perm = PERM_FULL_CONTROL;
+      {
+        std::lock_guard lock {client_auth_mutex()};
+        for (const auto &named_cert : client_root.named_devices) {
+          if (named_cert.cert == last_verified_client_cert) {
+            perm = named_cert.perm;
+            break;
+          }
+        }
+      }
+      tree.put("root.Permission", std::to_string(perm));
     } else {
       tree.put("root.mac", "00:00:00:00:00:00");
+      tree.put("root.Permission", "0");
     }
 
     // Moonlight clients track LAN IPv6 addresses separately from LocalIP which is expected to
@@ -1329,10 +1460,100 @@ namespace nvhttp {
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
       named_cert_node["enabled"] = named_cert.enabled;
+      named_cert_node["perm"] = named_cert.perm;
+      named_cert_node["always_use_virtual_display"] = named_cert.always_use_virtual_display;
+      named_cert_node["view_only"] = (named_cert.perm & PERM_INPUT_MASK) == 0;
+      if (const auto spki = crypto::spki_sha256_id(named_cert.cert); !spki.empty()) {
+        named_cert_node["spki_sha256"] = spki;
+      }
       named_cert_nodes.push_back(named_cert_node);
     }
 
     return named_cert_nodes;
+  }
+
+  otp_ticket_t request_otp(std::string passphrase, std::string device_name, const std::uint32_t perm) {
+    if (passphrase.empty()) {
+      passphrase = crypto::rand_alphabet(16, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"sv);
+    }
+    if (passphrase.size() < 4) {
+      return {};
+    }
+
+    const auto generated_pin = crypto::rand_alphabet(4, "0123456789"sv);
+    {
+      auto &otp = otp_state();
+      std::lock_guard lock {otp.mutex};
+      otp.pin = generated_pin;
+      otp.passphrase = passphrase;
+      otp.device_name = device_name;
+      otp.perm = perm;
+      otp.created_at = std::chrono::steady_clock::now();
+    }
+
+    return otp_ticket_t {
+      .pin = generated_pin,
+      .passphrase = std::move(passphrase),
+      .client_name = std::move(device_name),
+      .expires_in_sec = static_cast<int>(OTP_EXPIRE_DURATION.count()),
+    };
+  }
+
+  bool update_client_permission(
+    const std::string_view uuid,
+    const std::optional<std::uint32_t> perm,
+    const std::optional<bool> always_vdisp,
+    const std::optional<bool> enabled,
+    nlohmann::json *out_client
+  ) {
+    std::string target_cert;
+    std::uint32_t effective_perm = PERM_FULL_CONTROL;
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      bool found = false;
+      bool enabled_changed = false;
+      for (auto &named_cert : client_root.named_devices) {
+        if (named_cert.uuid != uuid) {
+          continue;
+        }
+        if (perm.has_value()) {
+          named_cert.perm = *perm;
+        }
+        if (always_vdisp.has_value()) {
+          named_cert.always_use_virtual_display = *always_vdisp;
+        }
+        if (enabled.has_value() && named_cert.enabled != *enabled) {
+          named_cert.enabled = *enabled;
+          enabled_changed = true;
+        }
+        target_cert = named_cert.cert;
+        effective_perm = named_cert.perm;
+        if (out_client) {
+          *out_client = nlohmann::json {
+            {"uuid", named_cert.uuid},
+            {"name", named_cert.name},
+            {"enabled", named_cert.enabled},
+            {"perm", named_cert.perm},
+            {"always_use_virtual_display", named_cert.always_use_virtual_display},
+            {"view_only", (named_cert.perm & PERM_INPUT_MASK) == 0},
+          };
+        }
+        found = true;
+        break;
+      }
+      if (!found) {
+        return false;
+      }
+      if (enabled_changed) {
+        rebuild_client_cert_chain();
+      }
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
+    }
+
+    input::set_client_input_allowed(target_cert, (effective_perm & PERM_INPUT_MASK) != 0);
+    return true;
   }
 
   /**

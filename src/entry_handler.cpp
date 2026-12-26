@@ -26,16 +26,12 @@ extern "C" {
 
 using namespace std::literals;
 
-std::string get_launch_ui_url(const std::optional<std::string> &path) {
-  std::string url = std::format("https://{}:{}", net::get_bind_address_url_host(), static_cast<int>(net::map_port(confighttp::PORT_HTTPS)));
-  if (path) {
-    url += *path;
-  }
-  return url;
+std::string get_launch_ui_url(const std::optional<std::string> & /*path*/) {
+  return {};
 }
 
-void launch_ui(const std::optional<std::string> &path) {
-  platf::open_url(get_launch_ui_url(path));
+void launch_ui(const std::optional<std::string> & /*path*/) {
+  // Web UI is stripped in headless LinkPulse engine.
 }
 
 namespace args {

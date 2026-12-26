@@ -10,6 +10,7 @@ extern "C" {
 
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cmath>
@@ -35,6 +36,7 @@ extern "C" {
 #include "logging.h"
 #include "platform/common.h"
 #include "platform/virtualhid_input.h"
+#include "string_hash.h"
 #include "thread_pool.h"
 #include "utility.h"
 
@@ -196,6 +198,32 @@ namespace input {
   // Indexed by the Moonlight button ID (BUTTON_LEFT = 1 through BUTTON_X2 = 5); slot 0 is unused.
   static std::array<std::weak_ptr<input_t>, BUTTON_X2 + 1> mouse_press {};
 
+  static std::atomic<bool> g_view_only_enforced {false};
+
+  struct client_input_perm_state_t {
+    std::mutex mutex;
+    std::unordered_map<std::string, bool, util::transparent_string_hash, std::equal_to<>> allowed_by_session;
+  };
+
+  client_input_perm_state_t &client_input_perm_state() {
+    static client_input_perm_state_t state;
+    return state;
+  }
+
+  bool is_view_only_enforced() noexcept {
+    return g_view_only_enforced.load(std::memory_order_acquire);
+  }
+
+  bool is_client_input_allowed(const std::string_view session_id) {
+    if (session_id.empty()) {
+      return true;
+    }
+    auto &state = client_input_perm_state();
+    std::lock_guard lock {state.mutex};
+    const auto it = state.allowed_by_session.find(session_id);
+    return it == state.allowed_by_session.end() ? true : it->second;
+  }
+
   static platf::input_t platf_input;
 #ifdef SUNSHINE_TESTS
   /**
@@ -318,11 +346,15 @@ namespace input {
      */
     input_t(
       safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event,
-      platf::feedback_queue_t feedback_queue
+      platf::feedback_queue_t feedback_queue,
+      std::string session_id = {}
     ):
+        session_id {std::move(session_id)},
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)} {
     }
+
+    std::string session_id;  ///< Paired-client identity used for live per-client input gating.
 
     // Keep track of alt+ctrl+shift key combo
     int shortcutFlags {};  ///< Shortcut flags.
@@ -2247,6 +2279,11 @@ namespace input {
     // Print the final input packet
     input::print(payload);
 
+    // Live view-only gate (global P1/ViewOnly enforcement or per-client permission).
+    if (is_view_only_enforced() || !is_client_input_allowed(input->session_id)) {
+      return true;
+    }
+
 #ifdef SUNSHINE_TESTS
     if (const auto &hook = input_packet_hook(); hook) {
       hook(util::endian::little(payload->magic));
@@ -2384,6 +2421,44 @@ namespace input {
         // (0x0100-0x0103) are released with the same code they were pressed with.
         emit_keyboard_update(map_keycode(vk_from_kpid(key)), true, flags_from_kpid(key), state.extended);
         state.owner.reset();
+      }
+    }
+  }
+
+  void set_view_only_enforced(const bool enforced) {
+    const bool previous = g_view_only_enforced.exchange(enforced, std::memory_order_acq_rel);
+    if (enforced && !previous) {
+      dispatch_input_task([]() {
+        reset_mouse_buttons();
+        reset_keyboard_keys();
+      });
+    }
+    BOOST_LOG(info) << "Input view_only_enforced set to "sv << (enforced ? "true"sv : "false"sv);
+  }
+
+  void set_client_input_allowed(const std::string_view session_id, const bool allowed) {
+    if (session_id.empty()) {
+      return;
+    }
+    {
+      auto &state = client_input_perm_state();
+      std::lock_guard lock {state.mutex};
+      state.allowed_by_session.insert_or_assign(std::string {session_id}, allowed);
+    }
+    if (!allowed) {
+      std::shared_ptr<input_t> active_input;
+      {
+        auto &retained = retained_input_state();
+        std::lock_guard lock {retained.mutex};
+        if (const auto it = retained.inputs.find(session_id); it != retained.inputs.end()) {
+          active_input = it->second;
+        }
+      }
+      if (active_input) {
+        dispatch_input_task([active_input = std::move(active_input)]() {
+          reset_mouse_buttons(active_input);
+          reset_keyboard_keys(active_input);
+        });
       }
     }
   }
@@ -2583,9 +2658,10 @@ namespace input {
       } else {
         input = std::make_shared<input_t>(
           mail->event<input::touch_port_t>(mail::touch_port),
-          mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
+          mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback),
+          session_id
         );
-        state.inputs.try_emplace(std::move(session_id), input);
+        state.inputs.try_emplace(session_id, input);
       }
 
       // The previous transport can time out after the replacement has already started typing.
@@ -2604,9 +2680,9 @@ namespace input {
       });
     }
 
-    // Workaround to ensure new frames will be captured when a client connects
-    task_pool.pushDelayed([]() {
-      if (platf_input) {
+    // Workaround to ensure new frames will be captured when a client connects (skipped in view-only mode)
+    task_pool.pushDelayed([session_id = std::move(session_id)]() {
+      if (platf_input && !is_view_only_enforced() && is_client_input_allowed(session_id)) {
         platf::move_mouse(platf_input, 1, 1);
         platf::move_mouse(platf_input, -1, -1);
       }
