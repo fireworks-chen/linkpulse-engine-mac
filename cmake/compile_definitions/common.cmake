@@ -67,7 +67,8 @@ elseif(UNIX)
     endif()
 endif()
 
-# libvirtualhid
+# libvirtualhid (CoreGraphics keyboard/mouse only; never build closed-source macOS VirtualHIDBroker)
+set(LIBVIRTUALHID_BUILD_MACOS_BROKER OFF CACHE BOOL "Disable macOS Virtual HID Broker" FORCE)
 CPMGetPackage(libvirtualhid)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
 list(APPEND PLATFORM_TARGET_FILES

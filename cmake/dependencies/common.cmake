@@ -14,8 +14,8 @@ CPMAddPackage(NAME moonlight-common-c DOWNLOAD_ONLY YES)
 set(ENET_NO_INSTALL ON CACHE BOOL "Don't install any libraries built for enet")
 add_subdirectory("${moonlight-common-c_SOURCE_DIR}/enet" "${moonlight-common-c_BINARY_DIR}/enet")
 
-# web server
-CPMGetPackage(simple_web_server)
+# web server (header-only; download only so its CMakeLists does not probe Homebrew Boost/OpenSSL)
+CPMAddPackage(NAME simple_web_server DOWNLOAD_ONLY YES)
 
 set(SUNSHINE_DEPENDENCY_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/dependency-include")
 

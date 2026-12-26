@@ -1,0 +1,385 @@
+name: Build macOS arm64 Engine
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  build-engine-mac:
+    name: macOS 15 arm64 Static Engine
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install minimal static build dependencies
+        run: |
+          brew install cmake ninja pkgconf opus
+          if brew install openssl@4; then
+            OPENSSL_PREFIX="$(brew --prefix openssl@4)"
+          else
+            brew install openssl@3
+            OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          fi
+          if [[ ! -f "${OPENSSL_PREFIX}/lib/libssl.a" || ! -f "${OPENSSL_PREFIX}/lib/libcrypto.a" ]]; then
+            brew install openssl@3
+            OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          fi
+          echo "OPENSSL_PREFIX=${OPENSSL_PREFIX}" >> "$GITHUB_ENV"
+          echo "OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          ls -la "${OPENSSL_PREFIX}/lib/libssl.a" "${OPENSSL_PREFIX}/lib/libcrypto.a"
+          ls -la "$(brew --prefix opus)/lib"
+
+      - name: Configure CMake (arm64, macOS 15.0+, static non-system libs)
+        run: |
+          cmake -B build -G Ninja -S . \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_ENABLE_UPNP=OFF \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DSUNSHINE_BUILD_HOMEBREW=OFF \
+            -DBOOST_USE_STATIC=ON \
+            -DSUNSHINE_FORCE_CPM_BOOST=ON \
+            -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+            -DOpus_ROOT_DIR="${OPUS_PREFIX}" \
+            -DOPUS_USE_STATIC=ON \
+            -DSUNSHINE_PUBLISHER_NAME="LinkPulse" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/fireworks-chen/linkpulse" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/fireworks-chen/linkpulse/issues"
+
+      - name: Build linkpulse-mac-engine
+        run: |
+          cmake --build build --parallel "$(sysctl -n hw.ncpu)" -- -k 0
+          ls -lh build/linkpulse-mac-engine
+
+      - name: Strip and ad-hoc codesign arm64 Mach-O
+        run: |
+          strip -x build/linkpulse-mac-engine
+          codesign --force --sign - build/linkpulse-mac-engine
+          codesign --verify --verbose=2 build/linkpulse-mac-engine
+          ls -lh build/linkpulse-mac-engine
+
+      - name: Verify arm64 Mach-O and ZERO Homebrew/local dylib dependencies
+        run: |
+          set -euo pipefail
+          BIN="build/linkpulse-mac-engine"
+
+          echo "=== file ==="
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -q "Mach-O 64-bit executable arm64"
+
+          echo "=== otool -L ==="
+          OTOOL_OUT="$(otool -L "$BIN")"
+          echo "$OTOOL_OUT"
+
+          # Assert zero Homebrew / local / rpath dylib references; only /System/Library/ and /usr/lib/ allowed.
+          BAD_DEPS="$(echo "$OTOOL_OUT" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
+          if [[ -n "$BAD_DEPS" ]]; then
+            echo "ERROR: Forbidden non-system dynamic library dependencies detected:"
+            echo "$BAD_DEPS"
+            exit 1
+          fi
+          echo "PASS: Zero /opt/homebrew, /usr/local, or @rpath dynamic library dependencies."
+
+      - name: Run headless smoke tests (auth, IPC, OTP, view-only, parent watchdog)
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          BIN = os.path.abspath("build/linkpulse-mac-engine")
+
+          def http_req(url, method="GET", token=None, body=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              headers = {}
+              if token is not None:
+                  headers["Authorization"] = f"Bearer {token}"
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=5) as resp:
+                      return resp.status, resp.read().decode("utf-8")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8")
+
+          # 1. Missing LINKPULSE_CORE_TOKEN must fail fast with non-zero exit
+          with tempfile.TemporaryDirectory() as tmpdir:
+              env = os.environ.copy()
+              env.pop("LINKPULSE_CORE_TOKEN", None)
+              env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
+              res = subprocess.run([BIN], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+              assert res.returncode != 0, f"Expected non-zero exit without token, got {res.returncode}"
+              print(f"PASS [1/4]: Missing token rejected with exit code {res.returncode}")
+
+          # 2. Full loopback IPC + Bearer + OTP + view-only + /serverinfo + clean shutdown
+          token = "a" * 64
+          with tempfile.TemporaryDirectory() as tmpdir:
+              env = os.environ.copy()
+              env["LINKPULSE_CORE_TOKEN"] = token
+              env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
+              proc = subprocess.Popen(
+                  [BIN],
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  bufsize=1,
+              )
+              try:
+                  ready = None
+                  deadline = time.monotonic() + 20.0
+                  while time.monotonic() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
+                          if proc.poll() is not None:
+                              stderr_txt = proc.stderr.read()
+                              raise RuntimeError(f"Engine exited early ({proc.returncode}): {stderr_txt}")
+                          time.sleep(0.05)
+                          continue
+                      print("STDOUT:", line.strip())
+                      if line.startswith("LINKPULSE_CORE_READY "):
+                          ready = json.loads(line[len("LINKPULSE_CORE_READY "):].strip())
+                          break
+                  assert ready is not None, "Timed out waiting for LINKPULSE_CORE_READY"
+                  assert ready["scheme"] == "http", ready
+                  assert isinstance(ready["port"], int) and ready["port"] > 0, ready
+                  assert ready["pid"] == proc.pid, ready
+                  assert ready["http_port"] == 48189, ready
+                  assert ready["https_port"] == 48184, ready
+                  assert re.fullmatch(r"spki-[0-9a-f]{64}", ready["spki_sha256"]), ready
+
+                  # Cross-check spki_sha256 against OpenSSL on the generated cacert.pem
+                  cert_path = os.path.join(tmpdir, "credentials", "cacert.pem")
+                  pub_der = subprocess.check_output(
+                      ["openssl", "x509", "-in", cert_path, "-pubkey", "-noout"],
+                  )
+                  pub_der_bytes = subprocess.check_output(
+                      ["openssl", "pkey", "-pubin", "-outform", "DER"],
+                      input=pub_der,
+                  )
+                  import hashlib
+                  expected_spki = "spki-" + hashlib.sha256(pub_der_bytes).hexdigest()
+                  assert ready["spki_sha256"] == expected_spki, f"{ready['spki_sha256']} != {expected_spki}"
+
+                  # Verify Desktop-only apps.json auto-generated
+                  with open(os.path.join(tmpdir, "apps.json"), "r", encoding="utf-8") as f:
+                      apps_doc = json.load(f)
+                  assert [a["name"] for a in apps_doc["apps"]] == ["Desktop"], apps_doc
+
+                  base = f"http://127.0.0.1:{ready['port']}"
+
+                  # Auth checks (no token -> 401, wrong token -> 401)
+                  st, _ = http_req(f"{base}/internal/health")
+                  assert st == 401, f"Expected 401 without Authorization, got {st}"
+                  st, _ = http_req(f"{base}/internal/health", token="wrong-token")
+                  assert st == 401, f"Expected 401 with wrong token, got {st}"
+
+                  # Valid health check
+                  st, body = http_req(f"{base}/internal/health", token=token)
+                  assert st == 200, f"Expected 200 on /internal/health, got {st}: {body}"
+                  health = json.loads(body)
+                  for key in (
+                      "active_sessions",
+                      "video_state",
+                      "audio_state",
+                      "last_sc_error_code",
+                      "view_only_enforced",
+                      "spki_sha256",
+                  ):
+                      assert key in health, f"Missing {key} in health: {health}"
+                  assert health["active_sessions"] == 0, health
+                  assert health["view_only_enforced"] is False, health
+                  assert health["spki_sha256"] == expected_spki, health
+
+                  # Input mode hot toggle
+                  st, body = http_req(f"{base}/internal/input-mode", method="POST", token=token, body={"view_only_enforced": True})
+                  assert st == 200 and json.loads(body)["view_only_enforced"] is True, body
+                  st, body = http_req(f"{base}/internal/health", token=token)
+                  assert json.loads(body)["view_only_enforced"] is True, body
+                  st, body = http_req(f"{base}/internal/input-mode", method="POST", token=token, body={"view_only_enforced": False})
+                  assert st == 200 and json.loads(body)["view_only_enforced"] is False, body
+
+                  # OTP endpoint (180s TTL)
+                  st, body = http_req(f"{base}/internal/otp", method="POST", token=token, body={"client_name": "SmokeTestMac"})
+                  assert st == 200, body
+                  otp = json.loads(body)
+                  assert re.fullmatch(r"\d{4}", otp["pin"]), otp
+                  assert len(otp["passphrase"]) >= 4, otp
+                  assert otp["expires_in_sec"] == 180 and otp["ttl_seconds"] == 180, otp
+                  assert otp["host_spki_sha256"] == expected_spki, otp
+
+                  # Clients list, pending PINs, display target (numeric & string), disconnect
+                  st, body = http_req(f"{base}/internal/clients/list", token=token)
+                  assert st == 200 and isinstance(json.loads(body)["clients"], list), body
+                  st, body = http_req(f"{base}/internal/pin", token=token)
+                  assert st == 200 and isinstance(json.loads(body)["pending"], list), body
+                  st, body = http_req(f"{base}/internal/display-target", token=token)
+                  assert st == 200, body
+                  st, body = http_req(f"{base}/internal/display-target", method="POST", token=token, body={"display_id": 12345})
+                  assert st == 200 and json.loads(body)["display_target"] == "12345", body
+                  st, body = http_req(f"{base}/internal/display-target", method="POST", token=token, body={"display_id": ""})
+                  assert st == 200 and json.loads(body)["display_target"] == "", body
+                  st, body = http_req(f"{base}/internal/session/disconnect", method="POST", token=token, body={})
+                  assert st == 200, body
+
+                  # GameStream HTTP /serverinfo on 48189 advertises HTTPS 48184 (retry briefly for nvhttp bind)
+                  xml_body = ""
+                  st = 0
+                  for _ in range(30):
+                      try:
+                          st, xml_body = http_req("http://127.0.0.1:48189/serverinfo")
+                          if st == 200:
+                              break
+                      except Exception:
+                          time.sleep(0.1)
+                  assert st == 200, f"Expected 200 from :48189/serverinfo, got {st}"
+                  assert "<HttpsPort>48184</HttpsPort>" in xml_body, xml_body
+                  assert "<ExternalPort>48189</ExternalPort>" in xml_body, xml_body
+
+                  print("PASS [2/4]: Ready handshake, SPKI SHA-256, 401 auth, 200 health, OTP, view-only, and 48189/48184 ports verified")
+
+                  # Clean shutdown via /internal/shutdown
+                  st, body = http_req(f"{base}/internal/shutdown", method="POST", token=token, body={})
+                  assert st == 200, body
+                  proc.wait(timeout=10)
+                  print(f"PASS [3/4]: Clean /internal/shutdown exited with code {proc.returncode}")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait(timeout=5)
+
+          # 3. Parent-death watchdog test (kqueue EVFILT_PROC NOTE_EXIT)
+          with tempfile.TemporaryDirectory() as tmpdir:
+              parent_script = f"""
+          import os, subprocess, sys, time
+          env = os.environ.copy()
+          env["LINKPULSE_CORE_TOKEN"] = "{token}"
+          env["LINKPULSE_ENGINE_DATA_DIR"] = {tmpdir!r}
+          p = subprocess.Popen([{BIN!r}], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+          for line in p.stdout:
+              if line.startswith("LINKPULSE_CORE_READY "):
+                  print("ENGINE_PID=" + str(p.pid), flush=True)
+                  break
+          time.sleep(30)
+          """
+              parent = subprocess.Popen(
+                  [sys.executable, "-c", parent_script],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  bufsize=1,
+              )
+              engine_pid = None
+              try:
+                  line = parent.stdout.readline().strip()
+                  assert line.startswith("ENGINE_PID="), f"Unexpected parent output: {line!r} stderr={parent.stderr.read()}"
+                  engine_pid = int(line.split("=", 1)[1])
+
+                  t0 = time.monotonic()
+                  os.kill(parent.pid, signal.SIGKILL)
+                  parent.wait(timeout=5)
+
+                  exited = False
+                  while time.monotonic() - t0 < 2.0:
+                      try:
+                          os.kill(engine_pid, 0)
+                      except ProcessLookupError:
+                          exited = True
+                          break
+                      time.sleep(0.01)
+                  elapsed_ms = (time.monotonic() - t0) * 1000.0
+                  assert exited, f"Engine pid {engine_pid} did not self-destruct after parent SIGKILL!"
+                  assert elapsed_ms <= 500.0, f"Engine took too long to self-destruct: {elapsed_ms:.1f} ms"
+                  print(f"PASS [4/4]: Parent-death kqueue watchdog self-destructed engine pid {engine_pid} in {elapsed_ms:.1f} ms")
+              finally:
+                  if parent.poll() is None:
+                      parent.kill()
+                  if engine_pid is not None:
+                      try:
+                          os.kill(engine_pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+          PY
+
+      - name: Package linkpulse-mac-engine-arm64.tar.gz and SHA256SUMS.txt
+        run: |
+          mkdir -p dist/stage
+          cp build/linkpulse-mac-engine dist/stage/linkpulse-mac-engine
+          cp LICENSE dist/stage/LICENSE
+          if [[ -f NOTICE ]]; then
+            cp NOTICE dist/stage/NOTICE
+          fi
+          chmod +x dist/stage/linkpulse-mac-engine
+          tar -C dist/stage -czf dist/linkpulse-mac-engine-arm64.tar.gz .
+          (cd dist && shasum -a 256 linkpulse-mac-engine-arm64.tar.gz > SHA256SUMS.txt)
+          cp dist/SHA256SUMS.txt dist/linkpulse-mac-engine-arm64.tar.gz.sha256
+          cat dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linkpulse-mac-engine-arm64
+          path: |
+            dist/linkpulse-mac-engine-arm64.tar.gz
+            dist/SHA256SUMS.txt
+            dist/linkpulse-mac-engine-arm64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          OTOOL_OUT="$(otool -L build/linkpulse-mac-engine)"
+          NOTES=$(cat <<EOF
+          ## LinkPulse Headless macOS Apple Silicon (\`arm64\`) Engine \`${TAG}\`
+
+          - **Target**: Apple Silicon (\`arm64\`, M1+), macOS 15.0+ SDK (macOS 25/26+ runtime)
+          - **License**: GPL-3.0-only (based on \`LizardByte/Sunshine\`)
+          - **Default Ports**: HTTPS \`48184\` / HTTP \`48189\` / Video \`48198\` / Control \`48199\` / Audio \`48200\` / RTSP \`48210\`
+          - **SHA-256 (\`linkpulse-mac-engine-arm64.tar.gz\`)**: \`${SHA256}\`
+
+          ### \`otool -L linkpulse-mac-engine\`
+          \`\`\`text
+          ${OTOOL_OUT}
+          \`\`\`
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; keeping published immutable assets."
+          else
+            gh release create "${TAG}" \
+              dist/linkpulse-mac-engine-arm64.tar.gz \
+              dist/SHA256SUMS.txt \
+              dist/linkpulse-mac-engine-arm64.tar.gz.sha256 \
+              --title "LinkPulse macOS arm64 Engine ${TAG}" \
+              --notes "${NOTES}"
+          fi

@@ -20,11 +20,19 @@ if(WIN32)
     )
 endif()
 
+if(APPLE)
+    option(SUNSHINE_FORCE_CPM_BOOST "Build static Boost via CPM instead of system/Homebrew Boost" ON)
+else()
+    option(SUNSHINE_FORCE_CPM_BOOST "Build static Boost via CPM instead of system/Homebrew Boost" OFF)
+endif()
+
 if(BOOST_USE_STATIC)
     set(Boost_USE_STATIC_LIBS ON)  # cmake-lint: disable=C0103
 endif()
 
-find_package(Boost ${BOOST_MINIMUM_VERSION} CONFIG COMPONENTS ${BOOST_COMPONENTS})
+if(NOT SUNSHINE_FORCE_CPM_BOOST)
+    find_package(Boost ${BOOST_MINIMUM_VERSION} CONFIG COMPONENTS ${BOOST_COMPONENTS})
+endif()
 if(NOT Boost_FOUND)
     message(STATUS "Boost v${BOOST_MINIMUM_VERSION}+ package not found in the system. Falling back to CPM.")
 
