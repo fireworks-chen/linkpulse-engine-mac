@@ -14,6 +14,7 @@
 // platform includes
 #ifdef __APPLE__
   #include "platform/macos/misc.h"
+  #include "platform/macos/parent_watchdog.h"
 
   #include <mach-o/dyld.h>
 #endif
@@ -372,6 +373,9 @@ int main(int argc, char *argv[]) {
 
   // Create signal handler after logging has been initialized
   auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+#ifdef __APPLE__
+  auto parent_watchdog_guard = platf::macos::start_parent_watchdog(shutdown_event);
+#endif
   on_signal(SIGINT, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
     BOOST_LOG(info) << "Interrupt handler called"sv;
 

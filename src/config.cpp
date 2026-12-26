@@ -897,7 +897,7 @@ namespace config {
     {},  // Password Salt
     platf::appdata().string() + "/sunshine.conf",  // config file
     {},  // cmd args
-    47989,  // Base port number
+    48189,  // LinkPulse base port (HTTPS 48184 / HTTP 48189 / Video 48198 / Control 48199 / Audio 48200 / RTSP 48210)
     "ipv4",  // Address family
     {},  // Bind address
     platf::appdata().string() + "/sunshine.log",  // log file
@@ -1932,14 +1932,27 @@ namespace config {
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__
-    // TODO: Android can possibly support this
     if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
-      fs::permissions(
-        stream.file_apps,
-        fs::perms::owner_read | fs::perms::owner_write,
-        fs::perm_options::add
-      );
+      constexpr std::string_view default_apps_json = R"({
+  "env": {},
+  "apps": [
+    {
+      "name": "Desktop"
+    }
+  ]
+}
+)";
+      if (file_handler::write_file(stream.file_apps.c_str(), std::string {default_apps_json}) == 0) {
+        std::error_code perm_ec;
+        fs::permissions(
+          stream.file_apps,
+          fs::perms::owner_read | fs::perms::owner_write,
+          fs::perm_options::add,
+          perm_ec
+        );
+      } else {
+        BOOST_LOG(error) << "Failed to write default Desktop-only apps.json to "sv << stream.file_apps;
+      }
     }
 #endif
 
