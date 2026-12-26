@@ -27,49 +27,9 @@
 namespace platf {
   using namespace std::literals;
 
-  bool request_microphone_permission(AVAuthorizationStatus authorization_status, const microphone_permission_request_t &request_access) {
-    if (authorization_status == AVAuthorizationStatusNotDetermined) {
-      BOOST_LOG(info) << "Requesting microphone permission for the configured audio sink."sv;
-    }
-
-    auto permission_granted = std::atomic<bool> {authorization_status == AVAuthorizationStatusAuthorized};
-    if (authorization_status == AVAuthorizationStatusNotDetermined) {
-      auto permission_resolved = dispatch_semaphore_create(0);
-      request_access([&](bool granted) {
-        permission_granted = granted;
-        dispatch_semaphore_signal(permission_resolved);
-      });
-
-      dispatch_semaphore_wait(permission_resolved, DISPATCH_TIME_FOREVER);
-      dispatch_release(permission_resolved);
-    }
-
-    if (!permission_granted.load()) {
-      if (authorization_status == AVAuthorizationStatusRestricted) {
-        BOOST_LOG(error) << "Microphone access is restricted by macOS."sv;
-      } else {
-        BOOST_LOG(error) << "Microphone access was denied. Enable Sunshine in System Settings -> Privacy & Security -> Microphone."sv;
-      }
-    }
-
-    return permission_granted.load();
-  }
-
-  bool request_microphone_permission() {
-    return request_microphone_permission([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio], [](microphone_permission_callback_t callback) {
-      [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                               completionHandler:^(BOOL granted) {
-                                 callback(granted == YES);
-                               }];
-    });
-  }
-
   bool request_system_audio_permission() {
-    AVAudio *probe = [[AVAudio alloc] init];
-    probe.hostAudioEnabled = YES;
-    const bool started = [probe setupSystemTap:48000 frameSize:512 channels:2] == 0;
-    [probe release];
-    return started;
+    // Passive headless engine: never spawn a temporary tap probe at startup.
+    return false;
   }
 
   /**
@@ -237,173 +197,6 @@ namespace platf {
 }  // namespace platf
 
 @implementation AVAudio
-
-+ (NSArray<AVCaptureDevice *> *)microphones {
-  using namespace std::literals;
-  BOOST_LOG(debug) << "Discovering microphones"sv;
-
-  if ([[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:((NSOperatingSystemVersion) {10, 15, 0})]) {
-    BOOST_LOG(debug) << "Using modern AVCaptureDeviceDiscoverySession API"sv;
-    // This will generate a warning about AVCaptureDeviceDiscoverySession being
-    // unavailable before macOS 10.15, but we have a guard to prevent it from
-    // being called on those earlier systems.
-    // Unfortunately the supported way to silence this warning, using @available,
-    // produces linker errors for __isPlatformVersionAtLeast, so we have to use
-    // a different method.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunguarded-availability-new"
-    AVCaptureDeviceDiscoverySession *discoverySession = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal]
-                                                                                                               mediaType:AVMediaTypeAudio
-                                                                                                                position:AVCaptureDevicePositionUnspecified];
-    NSArray *devices = discoverySession.devices;
-    BOOST_LOG(debug) << "Found "sv << [devices count] << " devices using discovery session"sv;
-    return devices;
-#pragma clang diagnostic pop
-  } else {
-    BOOST_LOG(debug) << "Using legacy AVCaptureDevice API"sv;
-    // We're intentionally using a deprecated API here specifically for versions
-    // of macOS where it's not deprecated, so we can ignore any deprecation
-    // warnings:
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSArray *devices = [AVCaptureDevice devicesWithMediaType:AVMediaTypeAudio];
-    BOOST_LOG(debug) << "Found "sv << [devices count] << " devices using legacy API"sv;
-    return devices;
-#pragma clang diagnostic pop
-  }
-}
-
-+ (NSArray<NSString *> *)microphoneNames {
-  using namespace std::literals;
-  BOOST_LOG(debug) << "Retrieving microphone names"sv;
-  NSMutableArray *result = [NSMutableArray array];
-
-  for (AVCaptureDevice *device in [AVAudio microphones]) {
-    [result addObject:[device localizedName]];
-  }
-
-  BOOST_LOG(info) << "Found "sv << [result count] << " microphones"sv;
-  return result;
-}
-
-+ (AVCaptureDevice *)findMicrophone:(NSString *)name {
-  using namespace std::literals;
-
-  if (name == nil) {
-    BOOST_LOG(warning) << "Microphone not found: (nil)"sv;
-    return nil;
-  }
-
-  BOOST_LOG(debug) << "Searching for microphone: "sv << [name UTF8String];
-
-  for (AVCaptureDevice *device in [AVAudio microphones]) {
-    if ([[device localizedName] isEqualToString:name]) {
-      BOOST_LOG(info) << "Found microphone: "sv << [name UTF8String];
-      return device;
-    }
-  }
-
-  BOOST_LOG(warning) << "Microphone not found: "sv << [name UTF8String];
-  return nil;
-}
-
-- (int)setupMicrophone:(AVCaptureDevice *)device sampleRate:(UInt32)sampleRate frameSize:(UInt32)frameSize channels:(UInt8)channels {
-  using namespace std::literals;
-
-  if (device == nil) {
-    BOOST_LOG(error) << "Cannot setup microphone: device is nil"sv;
-    return -1;
-  }
-
-  BOOST_LOG(info) << "Setting up microphone: "sv << [[device localizedName] UTF8String] << " with "sv << sampleRate << "Hz, "sv << frameSize << " frames, "sv << (int) channels << " channels"sv;
-
-  self.audioCaptureSession = [[AVCaptureSession alloc] init];
-
-  NSError *nsError;
-  AVCaptureDeviceInput *audioInput = [AVCaptureDeviceInput deviceInputWithDevice:device error:&nsError];
-  if (audioInput == nil) {
-    BOOST_LOG(error) << "Failed to create audio input from device: "sv << (nsError ? [[nsError localizedDescription] UTF8String] : "unknown error"sv);
-    return -1;
-  }
-
-  if ([self.audioCaptureSession canAddInput:audioInput]) {
-    [self.audioCaptureSession addInput:audioInput];
-    BOOST_LOG(debug) << "Successfully added audio input to capture session"sv;
-  } else {
-    BOOST_LOG(error) << "Cannot add audio input to capture session"sv;
-    [audioInput dealloc];
-    return -1;
-  }
-
-  AVCaptureAudioDataOutput *audioOutput = [[AVCaptureAudioDataOutput alloc] init];
-
-  [audioOutput setAudioSettings:@{
-    (NSString *) AVFormatIDKey: [NSNumber numberWithUnsignedInt:kAudioFormatLinearPCM],
-    (NSString *) AVSampleRateKey: [NSNumber numberWithUnsignedInt:sampleRate],
-    (NSString *) AVNumberOfChannelsKey: [NSNumber numberWithUnsignedInt:channels],
-    (NSString *) AVLinearPCMBitDepthKey: [NSNumber numberWithUnsignedInt:32],
-    (NSString *) AVLinearPCMIsFloatKey: @YES,
-    (NSString *) AVLinearPCMIsNonInterleaved: @NO
-  }];
-  BOOST_LOG(debug) << "Configured audio output with settings: "sv << sampleRate << "Hz, "sv << (int) channels << " channels, 32-bit float"sv;
-
-  dispatch_queue_attr_t qos = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, DISPATCH_QUEUE_PRIORITY_HIGH);
-  dispatch_queue_t recordingQueue = dispatch_queue_create("audioSamplingQueue", qos);
-
-  [audioOutput setSampleBufferDelegate:self queue:recordingQueue];
-
-  if ([self.audioCaptureSession canAddOutput:audioOutput]) {
-    [self.audioCaptureSession addOutput:audioOutput];
-    BOOST_LOG(debug) << "Successfully added audio output to capture session"sv;
-  } else {
-    BOOST_LOG(error) << "Cannot add audio output to capture session"sv;
-    [audioInput release];
-    [audioOutput release];
-    return -1;
-  }
-
-  self.audioConnection = [audioOutput connectionWithMediaType:AVMediaTypeAudio];
-
-  // Initialize buffer and signal
-  [self initializeAudioBuffer:channels];
-  BOOST_LOG(debug) << "Audio buffer initialized for microphone capture"sv;
-
-  [self.audioCaptureSession startRunning];
-  BOOST_LOG(info) << "Audio capture session started successfully"sv;
-
-  [audioInput release];
-  [audioOutput release];
-
-  return 0;
-}
-
-/**
- * @brief AVFoundation delegate method for processing microphone audio samples.
- * Called automatically when new audio samples are available from the microphone capture session.
- * Writes audio data directly to the shared circular buffer.
- * @param output The capture output that produced the sample buffer
- * @param sampleBuffer CMSampleBuffer containing the audio data
- * @param connection The capture connection that provided the sample buffer
- */
-- (void)captureOutput:(AVCaptureOutput *)output
-  didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
-         fromConnection:(AVCaptureConnection *)connection {
-  if (connection == self.audioConnection) {
-    AudioBufferList audioBufferList;
-    CMBlockBufferRef blockBuffer;
-
-    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, NULL, &audioBufferList, sizeof(audioBufferList), NULL, NULL, 0, &blockBuffer);
-
-    // NSAssert(audioBufferList.mNumberBuffers == 1, @"Expected interleaved PCM format but buffer contained %u streams", audioBufferList.mNumberBuffers);
-
-    // this is safe, because an interleaved PCM stream has exactly one buffer,
-    // and we don't want to do sanity checks in a performance critical exec path
-    AudioBuffer audioBuffer = audioBufferList.mBuffers[0];
-
-    platf::produceOrCountDrop(self, audioBuffer.mData, audioBuffer.mDataByteSize);
-    dispatch_semaphore_signal(self->audioSemaphore);
-  }
-}
 
 - (int)setupSystemTap:(UInt32)sampleRate frameSize:(UInt32)frameSize channels:(UInt8)channels {
   using namespace std::literals;
@@ -593,18 +386,7 @@ namespace platf {
   using namespace std::literals;
   BOOST_LOG(debug) << "AVAudio dealloc started"sv;
 
-  // Cleanup system tap resources using the generalized method
   [self cleanupSystemTapContext:nil];
-
-  // Cleanup microphone session (AVFoundation path)
-  if (self.audioCaptureSession) {
-    [self.audioCaptureSession stopRunning];
-    self.audioCaptureSession = nil;
-    BOOST_LOG(debug) << "Audio capture session stopped and released"sv;
-  }
-  self.audioConnection = nil;
-
-  // Use our centralized buffer cleanup method (handles signal and buffer cleanup)
   [self cleanupAudioBuffer];
 
   BOOST_LOG(debug) << "AVAudio dealloc completed"sv;
@@ -617,9 +399,9 @@ namespace platf {
 - (int)initializeSystemTapContext:(UInt32)sampleRate frameSize:(UInt32)frameSize channels:(UInt8)channels {
   using namespace std::literals;
 
-  // Check macOS version requirement
-  if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:((NSOperatingSystemVersion) {14, 0, 0})]) {
-    BOOST_LOG(error) << "macOS version requirement not met (need 14.0+)"sv;
+  // Core Audio Process Tap requires macOS 14.2+ (LinkPulse macOS host targets 15.0+/25+).
+  if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:((NSOperatingSystemVersion) {14, 2, 0})]) {
+    BOOST_LOG(error) << "macOS version requirement not met for Core Audio Process Tap (need 14.2+)"sv;
     return -1;
   }
 
@@ -660,7 +442,7 @@ namespace platf {
   CATapDescription *tapDescription = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excludeProcesses];
 
   // Set unique name and UUID for this instance
-  NSString *uniqueName = [NSString stringWithFormat:@"SunshineAVAudio-Tap-%p", (void *) self];
+  NSString *uniqueName = [NSString stringWithFormat:@"LinkPulseAudioTap-%p", (void *) self];
   NSUUID *uniqueUUID = [[NSUUID alloc] init];
 
   tapDescription.name = uniqueName;
@@ -722,8 +504,8 @@ namespace platf {
   };
 
   NSDictionary *aggregateProperties = @{
-    @kAudioAggregateDeviceNameKey: [NSString stringWithFormat:@"SunshineAggregate-%p", (void *) self],
-    @kAudioAggregateDeviceUIDKey: [NSString stringWithFormat:@"com.lizardbyte.sunshine.aggregate-%p", (void *) self],
+    @kAudioAggregateDeviceNameKey: [NSString stringWithFormat:@"LinkPulseAggregate-%p", (void *) self],
+    @kAudioAggregateDeviceUIDKey: [NSString stringWithFormat:@"io.linkpulse.engine.aggregate-%p", (void *) self],
     @kAudioAggregateDeviceTapListKey: @[subTapDictionary],
     @kAudioAggregateDeviceTapAutoStartKey: @NO,
     // Shows the tap in Audio MIDI Setup and HALLab where it's easier to inspect when set

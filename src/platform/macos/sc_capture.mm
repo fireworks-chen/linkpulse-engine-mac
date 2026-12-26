@@ -6,6 +6,7 @@
 
 // local includes
 #include "src/logging.h"
+#include "src/platform/macos/engine_telemetry.h"
 
 using namespace std::literals;
 
@@ -25,7 +26,9 @@ static SCShareableContent *copyShareableContent(void) {
 
   [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *content_error) {
     if (content_error) {
-      BOOST_LOG(error) << "SCCapture failed to get shareable content: "sv << error_description(content_error);
+      platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(content_error.code));
+      platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::error);
+      BOOST_LOG(error) << "SCCapture failed to get shareable content (code "sv << content_error.code << "): "sv << error_description(content_error);
     } else {
       shareableContent = [content retain];
     }
@@ -282,6 +285,10 @@ API_AVAILABLE(macos(14.0))
   SCStream *stream = [[SCStream alloc] initWithFilter:self.contentFilter configuration:self.streamConfiguration delegate:self];
   NSError *output_error = nil;
   if (!stream || ![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:nil error:&output_error]) {
+    if (output_error) {
+      platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(output_error.code));
+    }
+    platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::error);
     BOOST_LOG(error) << "SCCapture failed to create stream output: "sv << error_description(output_error);
     [stream release];
     return nil;
@@ -297,12 +304,16 @@ API_AVAILABLE(macos(14.0))
   dispatch_release(started);
 
   if (start_error) {
-    BOOST_LOG(error) << "SCCapture failed to start capture stream: "sv << error_description(start_error);
+    platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(start_error.code));
+    platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::error);
+    BOOST_LOG(error) << "SCCapture failed to start capture stream (code "sv << start_error.code << "): "sv << error_description(start_error);
     [start_error release];
     [stream release];
     return nil;
   }
 
+  platf::macos_telemetry::clear_sc_error();
+  platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::running);
   return stream;
 }
 
@@ -439,7 +450,9 @@ API_AVAILABLE(macos(14.0))
 
                 _updatingCursor = NO;
                 if (update_error) {
-                  BOOST_LOG(error) << "SCCapture failed to update cursor visibility: "sv << error_description(update_error);
+                  platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(update_error.code));
+                  platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::error);
+                  BOOST_LOG(error) << "SCCapture failed to update cursor visibility (code "sv << update_error.code << "): "sv << error_description(update_error);
                   self.streamFailed = YES;
                   if (self.frameSignal) {
                     dispatch_semaphore_signal(self.frameSignal);
@@ -476,7 +489,11 @@ API_AVAILABLE(macos(14.0))
       return;
     }
 
-    BOOST_LOG(error) << "SCCapture stream stopped: "sv << error_description(stop_error);
+    if (stop_error) {
+      platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(stop_error.code));
+    }
+    platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::error);
+    BOOST_LOG(error) << "SCCapture stream stopped (code "sv << (stop_error ? stop_error.code : 0) << "): "sv << error_description(stop_error);
     self.streamFailed = YES;
 
     // Wake the capture loop so the pipeline tears down and reinitializes.
@@ -507,6 +524,7 @@ API_AVAILABLE(macos(14.0))
   if (stream) {
     [stream stopCaptureWithCompletionHandler:^(NSError *stop_error) {}];
     [stream release];
+    platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::idle);
   }
 }
 

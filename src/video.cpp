@@ -1631,9 +1631,10 @@ namespace video {
     &vaapi,
 #endif
 #ifdef __APPLE__
-    &videotoolbox,
-#endif
+    &videotoolbox
+#else
     &software
+#endif
   };
 
   static encoder_t *chosen_encoder;

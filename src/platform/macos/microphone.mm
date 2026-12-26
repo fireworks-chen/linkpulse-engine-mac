@@ -1,6 +1,10 @@
 /**
  * @file src/platform/macos/microphone.mm
- * @brief Definitions for microphone capture on macOS.
+ * @brief Core Audio Process Tap audio capture on macOS (no BlackHole/AVFoundation fallback).
+ *
+ * When Process Tap setup fails (e.g., missing System Audio Recording permission), microphone()
+ * returns nullptr and records audio_degraded = true so src/audio.cpp enters A4 muted keep-alive
+ * while video streaming proceeds normally without blocking or black screen.
  */
 // local includes
 #include "src/audio.h"
@@ -8,29 +12,22 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/macos/av_audio.h"
+#include "src/platform/macos/engine_telemetry.h"
 
 namespace platf {
   using namespace std::literals;
 
-  /**
-   * @brief macOS microphone capture device and audio format state.
-   */
   struct av_mic_t: public mic_t {
-    AVAudio *av_audio_capture {};  ///< AV audio capture.
-    double bytes_per_ms = 0;  ///< Ring buffer bytes per millisecond of audio, for reporting lost audio.
-    std::chrono::steady_clock::time_point last_drop_report {};  ///< When lost audio was last reported.
-    double pending_dropped_ms = 0;  ///< Audio lost since the last report, in milliseconds.
+    AVAudio *av_audio_capture {};
+    double bytes_per_ms = 0;
+    std::chrono::steady_clock::time_point last_drop_report {};
+    double pending_dropped_ms = 0;
 
     ~av_mic_t() override {
       [av_audio_capture release];
+      macos_telemetry::set_audio_state(macos_telemetry::audio_state_e::idle, false);
     }
 
-    /**
-     * @brief Deliver a captured audio sample to Sunshine's audio pipeline.
-     *
-     * @param sample_in Sample in.
-     * @return Capture status reported to the streaming pipeline.
-     */
     capture_e sample(std::vector<float> &sample_in) override {
       const uint32_t neededBytes = static_cast<uint32_t>(sample_in.size() * sizeof(float));
       uint8_t *dst = reinterpret_cast<uint8_t *>(sample_in.data());
@@ -42,12 +39,9 @@ namespace platf {
         void *tail = TPCircularBufferTail(&av_audio_capture->audioSampleBuffer, &avail);
 
         if (avail == 0) {
-          // Using 5 second timeout to prevent indefinite hanging
           dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
           if (dispatch_semaphore_wait(av_audio_capture->audioSemaphore, timeout) != 0) {
             BOOST_LOG(warning) << "Audio sample timeout - no audio data received within 5 seconds"sv;
-
-            // Fill with silence and return to prevent hanging
             std::fill(sample_in.begin(), sample_in.end(), 0.0f);
             return capture_e::timeout;
           }
@@ -56,7 +50,6 @@ namespace platf {
 
         const uint32_t toCopy = (avail < remaining) ? avail : remaining;
         std::memcpy(dst, tail, toCopy);
-
         TPCircularBufferConsume(&av_audio_capture->audioSampleBuffer, toCopy);
 
         dst += toCopy;
@@ -72,109 +65,50 @@ namespace platf {
     }
   };
 
-  /**
-   * @brief macOS audio control state used to create microphone streams.
-   */
   struct macos_audio_control_t: public audio_control_t {
-    AVCaptureDevice *audio_capture_device {};  ///< Audio capture device.
-
   public:
-    /**
-     * @brief Update the sink value on the backend.
-     *
-     * @param sink Audio sink name to route or capture.
-     * @return Status from updating sink.
-     */
-    int set_sink(const std::string &sink) override {
-      BOOST_LOG(warning) << "audio_control_t::set_sink() unimplemented: "sv << sink;
+    int set_sink(const std::string & /*sink*/) override {
       return 0;
     }
 
-    /**
-     * @brief Create a microphone capture stream for the requested layout.
-     *
-     * @param mapping Opus channel mapping table for the requested layout.
-     * @param channels Number of audio channels in the stream.
-     * @param sample_rate Audio sample rate in hertz.
-     * @param frame_size Number of samples captured per audio frame.
-     * @param continuous_audio Continuous audio.
-     * @param host_audio_enabled Whether host playback should remain enabled during capture.
-     * @return Microphone capture object for the requested audio layout.
-     */
-    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, bool host_audio_enabled) override {
+    std::unique_ptr<mic_t> microphone(
+      const std::uint8_t * /*mapping*/,
+      int channels,
+      std::uint32_t sample_rate,
+      std::uint32_t frame_size,
+      bool /*continuous_audio*/,
+      bool host_audio_enabled
+    ) override {
       auto mic = std::make_unique<av_mic_t>();
       mic->av_audio_capture = [[AVAudio alloc] init];
       mic->bytes_per_ms = sample_rate * channels * sizeof(float) / 1000.0;
-
-      // Set the host audio enabled flag from the stream configuration
       mic->av_audio_capture.hostAudioEnabled = host_audio_enabled ? YES : NO;
-      BOOST_LOG(debug) << "Set hostAudioEnabled to: "sv << (host_audio_enabled ? "YES" : "NO");
 
-      if (config::audio.sink.empty()) {
-        // Use macOS system-wide audio tap
-        BOOST_LOG(info) << "Using macOS system audio tap for capture."sv;
-        BOOST_LOG(info) << "Sample rate: "sv << sample_rate << ", Frame size: "sv << frame_size << ", Channels: "sv << channels;
+      BOOST_LOG(info) << "Starting Core Audio Process Tap ("sv << sample_rate << "Hz, "sv << frame_size << " frames, "sv << channels << " ch, host_audio="sv << (host_audio_enabled ? "unmuted"sv : "muted"sv) << ")"sv;
 
-        if ([mic->av_audio_capture setupSystemTap:sample_rate frameSize:frame_size channels:channels]) {
-          BOOST_LOG(error) << "Failed to setup system audio tap."sv;
-          return nullptr;
-        }
-      } else {
-        // Use specified macOS audio sink
-        const char *audio_sink = config::audio.sink.c_str();
-        BOOST_LOG(info) << "Using configured audio sink "sv << audio_sink << " for capture."sv;
-
-        if (!request_microphone_permission()) {
-          return nullptr;
-        }
-
-        if ((audio_capture_device = [AVAudio findMicrophone:[NSString stringWithUTF8String:audio_sink]]) == nullptr) {
-          BOOST_LOG(error) << "opening microphone '"sv << audio_sink << "' failed. Please set a valid input source in the Sunshine config."sv;
-          BOOST_LOG(error) << "Available inputs:"sv;
-
-          for (NSString *name in [AVAudio microphoneNames]) {
-            BOOST_LOG(error) << "\t"sv << [name UTF8String];
-          }
-
-          return nullptr;
-        }
-
-        if ([mic->av_audio_capture setupMicrophone:audio_capture_device sampleRate:sample_rate frameSize:frame_size channels:channels]) {
-          BOOST_LOG(error) << "Failed to setup microphone."sv;
-          return nullptr;
-        }
+      if ([mic->av_audio_capture setupSystemTap:sample_rate frameSize:frame_size channels:static_cast<UInt8>(channels)] != 0) {
+        BOOST_LOG(warning) << "Core Audio Process Tap unavailable; entering A4 muted keep-alive (video continues unaffected)."sv;
+        macos_telemetry::set_audio_state(macos_telemetry::audio_state_e::unavailable_muted, true);
+        return nullptr;
       }
 
+      macos_telemetry::set_audio_state(macos_telemetry::audio_state_e::running, false);
       return mic;
     }
 
-    bool is_sink_available(const std::string &sink) override {
-      BOOST_LOG(warning) << "audio_control_t::is_sink_available() unimplemented: "sv << sink;
+    bool is_sink_available(const std::string & /*sink*/) override {
       return true;
     }
 
-    /**
-     * @brief Query host and virtual sink names available to Sunshine.
-     *
-     * @return Host and virtual sink names when the backend can report them.
-     */
     std::optional<sink_t> sink_info() override {
       sink_t sink;
-
       return sink;
     }
   };
 
   std::optional<audio_sink_map_t> audio_sinks() {
-    audio_sink_map_t sinks;
-    @autoreleasepool {
-      for (NSString *name in [AVAudio microphoneNames]) {
-        if (const auto *value = [name UTF8String]; value && *value) {
-          sinks.emplace(value, value);
-        }
-      }
-    }
-    return sinks;
+    // Core Audio Process Tap only; no legacy AVFoundation / BlackHole sink enumeration.
+    return audio_sink_map_t {};
   }
 
   std::unique_ptr<audio_control_t> audio_control() {
