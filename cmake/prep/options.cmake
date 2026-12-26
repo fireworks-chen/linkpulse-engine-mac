@@ -37,8 +37,8 @@ foreach(update_option IN ITEMS SUNSHINE_DEFAULT_UPDATE_CHECK_COMMAND SUNSHINE_DE
 endforeach()
 configure_file(cmake/prep/update_defaults.h.in generated/sunshine/update_defaults.h @ONLY ESCAPE_QUOTES)
 
-option(BUILD_DOCS "Build documentation" ON)
-option(BUILD_TESTS "Build tests" ON)
+option(BUILD_DOCS "Build documentation" OFF)
+option(BUILD_TESTS "Build tests" OFF)
 option(NPM_OFFLINE "Use offline npm packages. You must ensure packages are in your npm cache." OFF)
 
 option(BUILD_WERROR "Enable -Werror flag." OFF)
@@ -46,7 +46,8 @@ option(BUILD_WERROR "Enable -Werror flag." OFF)
 # if this option is set, the build will exit after configuring special package configuration files
 option(SUNSHINE_CONFIGURE_ONLY "Configure special files only, then exit." OFF)
 
-option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON)
+option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." OFF)
+option(SUNSHINE_ENABLE_UPNP "Enable UPnP port mapping." OFF)
 
 if(WIN32)
     option(SUNSHINE_USE_STATIC_QT

@@ -432,6 +432,7 @@ namespace config {
 
     updates_t updates;  ///< Package update settings.
     bool system_tray;  ///< Enable the system tray integration.
+    bool enable_discovery;  ///< Enable mDNS (_nvstream._tcp) service advertisement.
     std::vector<prep_cmd_t> prep_cmds;  ///< Preparation commands executed around application launch.
 
     // List of allowed origins for CSRF protection (e.g., "https://example.com,https://app.example.com")

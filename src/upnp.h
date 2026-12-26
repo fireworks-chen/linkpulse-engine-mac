@@ -4,8 +4,14 @@
  */
 #pragma once
 
+// standard includes
+#include <array>
+#include <memory>
+
+#ifdef SUNSHINE_ENABLE_UPNP
 // lib includes
 #include <miniupnpc/miniupnpc.h>
+#endif
 
 // local includes
 #include "platform/common.h"
@@ -20,6 +26,7 @@ namespace upnp {
   constexpr auto PORT_MAPPING_LIFETIME = 3600s;  ///< GameStream port offset for port mapping lifetime.
   constexpr auto REFRESH_INTERVAL = 120s;  ///< Protocol or platform constant for refresh interval.
 
+#ifdef SUNSHINE_ENABLE_UPNP
   /**
    * @brief Owning pointer to miniupnpc device discovery results.
    */
@@ -48,10 +55,6 @@ namespace upnp {
 
   /**
    * @brief Check whether a UPNP_GetValidIGD() status code identifies a usable IGD.
-   * @details Accepts every status code that identifies a valid IGD (connected, private-IP, or
-   * disconnected). The private_ip member only exists with MiniUPnPc >= 2.2.8 (API version 18);
-   * disconnected is 2 before API 18 and 3 starting with API 18, and unknown_device is 3 or 4
-   * respectively. Callers don't need to handle the version difference themselves.
    * @param status The status returned by UPNP_GetValidIGDStatus(), converted to igd_status_e.
    * @return `true` if the status identifies a usable IGD, `false` otherwise.
    */
@@ -59,18 +62,9 @@ namespace upnp {
 
   /**
    * @brief Get the valid IGD status.
-   * @param device The device.
-   * @param urls The URLs.
-   * @param data The IGD data.
-   * @param lan_addr The LAN address.
-   * @return The IGD status as an igd_status_e value, converted from the raw UPNP_GetValidIGD() result.
-   * @retval igd_status_e::none No IGD found.
-   * @retval igd_status_e::connected A valid connected IGD has been found.
-   * @retval igd_status_e::private_ip A valid connected IGD with a private IP address (MiniUPnPc >= 2.2.8 only).
-   * @retval igd_status_e::disconnected A valid IGD has been found but it reported as not connected.
-   * @retval igd_status_e::unknown_device An UPnP device has been found but was not recognized as an IGD.
    */
   igd_status_e UPNP_GetValidIGDStatus(device_t &device, urls_t *urls, IGDdatas *data, std::array<char, INET6_ADDRESS_STRLEN> &lan_addr);
+#endif  // SUNSHINE_ENABLE_UPNP
 
   /**
    * @brief Start UPnP port mapping and return its shutdown guard.

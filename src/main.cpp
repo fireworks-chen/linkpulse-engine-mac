@@ -42,8 +42,9 @@
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #include "process.h"
-#include "system_tray.h"
-#include "updates.h"
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+  #include "system_tray.h"
+#endif
 #include "upnp.h"
 #include "video.h"
 
@@ -402,9 +403,11 @@ int main(int argc, char *argv[]) {
     // Break out of the main loop
     shutdown_event->raise(true);
 
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     if (tray_is_enabled && config::sunshine.system_tray) {
       system_tray::end_tray();
     }
+#endif
 
     display_device_deinit_guard = nullptr;
   });
@@ -422,9 +425,11 @@ int main(int argc, char *argv[]) {
     // Break out of the main loop
     shutdown_event->raise(true);
 
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     if (tray_is_enabled && config::sunshine.system_tray) {
       system_tray::end_tray();
     }
+#endif
 
     display_device_deinit_guard = nullptr;
   });
@@ -505,23 +510,20 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
   if (tray_is_enabled && config::sunshine.system_tray) {
     BOOST_LOG(info) << "Starting system tray"sv;
-#if defined(_WIN32) || defined(__APPLE__)
+  #if defined(_WIN32) || defined(__APPLE__)
     system_tray::prepare_tray_virtualhid_license();
     system_tray::prepare_tray_virtualhid_driver();
-#endif
-#ifdef _WIN32
-    // TODO: Windows has a weird bug where when running as a service and on the first Windows boot,
-    // the tray icon would not appear even though Sunshine is running correctly otherwise.
-    // Restarting the service would allow the icon to appear normally.
-    // For now we will keep the Windows tray icon on a separate thread.
-    // Ideally, we would run the system tray on the main thread for all platforms.
+  #endif
+  #ifdef _WIN32
     system_tray::init_tray_threaded();
-#else
+  #else
     system_tray::init_tray();
-#endif
+  #endif
   }
+#endif
 
 #ifdef __APPLE__
   std::jthread macos_audio_permission_requester;
@@ -546,9 +548,7 @@ int main(int argc, char *argv[]) {
     });
   }
 
-  auto update_worker = updates::start(tray_is_enabled && config::sunshine.system_tray ? &system_tray::show_update_result : nullptr);
   mainThreadLoop(shutdown_event);
-  update_worker.request_stop();
 
   permission_watcher.request_stop();
   if (permission_watcher.joinable()) {
@@ -560,9 +560,6 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-  if (update_worker.joinable()) {
-    update_worker.join();
-  }
   httpThread.join();
   configThread.join();
   rtspThread.join();

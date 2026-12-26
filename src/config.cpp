@@ -854,7 +854,7 @@ namespace config {
     std::chrono::duration<double> {1 / 24.9},  // key_repeat_period
 
     "auto",  // Default gamepad profile.
-    {},  // Windows requests a backend choice; macOS defaults to Virtual HID Broker.
+    std::string {GAMEPAD_DRIVER_NONE},  // Virtual gamepads and VirtualHIDBroker are disabled.
     true,  // back as touchpad click enabled for PlayStation-style gamepads
     true,  // client gamepads with motion events use PlayStation-style emulation
     true,  // client gamepads with touchpads use PlayStation-style emulation
@@ -863,7 +863,7 @@ namespace config {
     true,  // keyboard enabled
     false,  // key_rightalt_to_key_win
     true,  // mouse enabled
-    true,  // controller enabled
+    false,  // controller disabled (no VirtualHIDBroker)
     true,  // always send scancodes
     true,  // high resolution scrolling
     true,  // native pen/touch support
@@ -903,7 +903,8 @@ namespace config {
     platf::appdata().string() + "/sunshine.log",  // log file
     false,  // notify_pre_releases
     {},  // updates
-    true,  // system_tray
+    false,  // system_tray
+    false,  // enable_discovery (LinkPulse advertises _linkpulse._udp instead)
     {},  // prep commands
     {},  // csrf_allowed_origins
     {},  // web_ui_base_path
@@ -1997,6 +1998,12 @@ namespace config {
     bool_f(vars, "keyboard", input.keyboard);
     bool_f(vars, "controller", input.controller);
 
+#ifdef __APPLE__
+    // Headless macOS engine hard-locks virtual gamepads off to avoid closed-source VirtualHIDBroker.
+    input.gamepad_driver = std::string {GAMEPAD_DRIVER_NONE};
+    input.controller = false;
+#endif
+
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
 
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
@@ -2014,6 +2021,10 @@ namespace config {
     generic_f(vars, "update_command_enabled", sunshine.updates.command_enabled, update_flag);
     string_f(vars, "update_command", sunshine.updates.command);
     bool_f(vars, "system_tray", sunshine.system_tray);
+    bool_f(vars, "enable_discovery", sunshine.enable_discovery);
+#ifdef __APPLE__
+    sunshine.system_tray = false;
+#endif
 
     int port = sunshine.port;
     int_between_f(vars, "port"s, port, {1024 + nvhttp::PORT_HTTPS, 65535 - rtsp_stream::RTSP_SETUP_PORT});

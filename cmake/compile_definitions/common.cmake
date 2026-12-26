@@ -188,11 +188,6 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/network.cpp"
         "${CMAKE_SOURCE_DIR}/src/network.h"
         "${CMAKE_SOURCE_DIR}/src/move_by_copy.h"
-        "${CMAKE_SOURCE_DIR}/src/system_tray.cpp"
-        "${CMAKE_SOURCE_DIR}/src/system_tray.h"
-        "${CMAKE_SOURCE_DIR}/src/update_sources.cpp"
-        "${CMAKE_SOURCE_DIR}/src/updates.cpp"
-        "${CMAKE_SOURCE_DIR}/src/updates.h"
         "${CMAKE_SOURCE_DIR}/src/task_pool.h"
         "${CMAKE_SOURCE_DIR}/src/thread_pool.h"
         "${CMAKE_SOURCE_DIR}/src/thread_safe.h"
@@ -231,8 +226,18 @@ if(NOT APPLE)
     include_directories(BEFORE SYSTEM "${NV_CODEC_HEADERS_13_1_INCLUDE_DIR}")
 endif()
 
+if(SUNSHINE_ENABLE_TRAY)
+    list(APPEND SUNSHINE_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/system_tray.cpp"
+            "${CMAKE_SOURCE_DIR}/src/system_tray.h")
+endif()
+
+if(SUNSHINE_ENABLE_UPNP)
+    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_ENABLE_UPNP=1)
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ${MINIUPNP_LIBRARIES})
+endif()
+
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
-        ${MINIUPNP_LIBRARIES}
         ${CMAKE_THREAD_LIBS_INIT}
         enet
         libdisplaydevice::display_device
@@ -246,6 +251,7 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
 
 # tray icon
 if(SUNSHINE_ENABLE_TRAY)
+    set(SUNSHINE_TRAY 1)
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES tray::tray)
 else()
     set(SUNSHINE_TRAY 0)

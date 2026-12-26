@@ -9,6 +9,7 @@
 #include <dns_sd.h>
 
 // local includes
+#include "src/config.h"
 #include "src/logging.h"
 #include "src/network.h"
 #include "src/nvhttp.h"
@@ -103,6 +104,10 @@ namespace platf::publish {
    *         deconstructed, will deregister the service.
    */
   [[nodiscard]] std::unique_ptr<::platf::deinit_t> start() {
+    if (!config::sunshine.enable_discovery) {
+      BOOST_LOG(info) << "mDNS _nvstream._tcp discovery disabled (enable_discovery = false)."sv;
+      return nullptr;
+    }
     auto serviceRef = DNSServiceRef {};
     const auto status = DNSServiceRegister(
       &serviceRef,

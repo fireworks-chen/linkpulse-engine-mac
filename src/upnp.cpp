@@ -2,6 +2,15 @@
  * @file src/upnp.cpp
  * @brief Definitions for UPnP port mapping.
  */
+#include "upnp.h"
+
+#ifndef SUNSHINE_ENABLE_UPNP
+namespace upnp {
+  std::unique_ptr<platf::deinit_t> start() {
+    return nullptr;
+  }
+}  // namespace upnp
+#else
 // standard includes
 #include <array>
 #include <stddef.h>  // workaround for type_t error in miniupnpc 2.3.3, see https://github.com/miniupnp/miniupnp/commit/e263ab6f56c382e10fed31347ec68095d691a0e8
@@ -19,7 +28,6 @@
 #include "nvhttp.h"
 #include "rtsp.h"
 #include "stream.h"
-#include "upnp.h"
 #include "utility.h"
 
 using namespace std::literals;
@@ -410,3 +418,4 @@ namespace upnp {
     return std::make_unique<deinit_t>();
   }
 }  // namespace upnp
+#endif  // SUNSHINE_ENABLE_UPNP

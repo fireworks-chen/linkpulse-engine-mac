@@ -5,9 +5,14 @@ cmake_minimum_required(VERSION 3.24)
 # libvirtualhid requires 3.24
 # todo - set this conditionally
 
+if(APPLE)
+    set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target macOS architecture (Apple Silicon only)" FORCE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+endif()
+
 project(Sunshine VERSION 0.0.0
-        DESCRIPTION "Self-hosted game stream host for Moonlight"
-        HOMEPAGE_URL "https://sunshine.lizardbyte.dev")
+        DESCRIPTION "LinkPulse headless macOS arm64 streaming engine (based on Sunshine)"
+        HOMEPAGE_URL "https://github.com/fireworks-chen/linkpulse-engine-mac")
 
 # Minimum separately installed Virtual HID Broker version supported by this build.
 set(LIBVIRTUALHID_MINIMUM_VERSION "2026.914.1218.10")
