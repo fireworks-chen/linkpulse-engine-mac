@@ -189,24 +189,6 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-#ifdef __APPLE__
-  // Bundle assets are referenced relative to the executable
-  // (e.g. ../Resources/assets), so anchor cwd to Contents/MacOS.
-  {
-    char executable[2048];
-    uint32_t size = sizeof(executable);
-    if (_NSGetExecutablePath(executable, &size) == 0) {
-      std::error_code ec;
-      auto exec_dir = std::filesystem::weakly_canonical(std::filesystem::path {executable}, ec).parent_path();
-      if (!ec) {
-        std::filesystem::current_path(exec_dir, ec);
-      }
-      if (ec) {
-        std::cerr << "Failed to set working directory to executable path: " << ec.message() << '\n';
-      }
-    }
-  }
-#endif
 #if defined(__linux__)
   // On Linux, child threads inherit capabilities from the parent at creation time.
   // We ensure the privileged worker starts while capabilities are still held,
@@ -449,12 +431,8 @@ int main(int argc, char *argv[]) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
   }
 
-  // Capture the pre-request state so access granted during this launch causes
-  // one clean restart after every verifiable required permission is available.
-  const bool permission_restart_needed = !platf::required_permissions_granted(platf::get_permission_statuses());
-#ifdef __APPLE__
-  platf::request_startup_permissions(tray_is_enabled && config::sunshine.system_tray);
-#endif
+  // Headless LinkPulse engine never pops startup privacy dialogs or self-restarts via fork+execv;
+  // permission UX and lifecycle are controlled exclusively by the enclosing LinkPulse app.
 
   auto proc_deinit_guard = proc::init();
   if (!proc_deinit_guard) {
@@ -525,40 +503,7 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-#ifdef __APPLE__
-  std::jthread macos_audio_permission_requester;
-  if (!permission_restart_needed) {
-    macos_audio_permission_requester = std::jthread([]() {
-      platf::request_startup_system_audio_permission();
-    });
-  }
-#endif
-
-  std::jthread permission_watcher;
-  if (permission_restart_needed) {
-    permission_watcher = std::jthread([](std::stop_token stop) {
-      while (!stop.stop_requested()) {
-        if (platf::required_permissions_granted(platf::get_permission_statuses())) {
-          BOOST_LOG(info) << "Required permissions granted; restarting Sunshine"sv;
-          platf::restart();
-          return;
-        }
-        std::this_thread::sleep_for(2s);
-      }
-    });
-  }
-
   mainThreadLoop(shutdown_event);
-
-  permission_watcher.request_stop();
-  if (permission_watcher.joinable()) {
-    permission_watcher.join();
-  }
-#ifdef __APPLE__
-  if (macos_audio_permission_requester.joinable()) {
-    macos_audio_permission_requester.join();
-  }
-#endif
 
   httpThread.join();
   configThread.join();

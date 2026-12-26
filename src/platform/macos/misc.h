@@ -80,11 +80,18 @@ namespace platf {
   bool request_system_audio_permission();
 
   /**
-   * @brief Check whether macOS has granted screen-capture permission.
+   * @brief Check whether macOS has granted screen-capture permission (passive, non-prompting).
    *
-   * @return True when Sunshine can capture the screen.
+   * @return True when LinkPulse can capture the screen.
    */
   bool is_screen_capture_allowed();
+
+  /**
+   * @brief Check whether macOS has granted accessibility/post-event permission (passive, non-prompting).
+   *
+   * @return True when CoreGraphics input injection is authorized.
+   */
+  bool is_accessibility_allowed();
 }  // namespace platf
 
 namespace dyn {
