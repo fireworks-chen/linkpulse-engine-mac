@@ -10,8 +10,9 @@ namespace confighttp {
   /**
    * @brief Start the loopback-only HTTP control server on 127.0.0.1:0 with Bearer token auth.
    *
-   * Requires env var LINKPULSE_CORE_TOKEN. Prints and flushes a single-line JSON handshake
-   * `LINKPULSE_CORE_READY {...}` to stdout immediately after binding and listening.
+   * Requires a hardened token delivered via stdin (`LINKPULSE_CORE_TOKEN=<hex>\n`) or an
+   * owner-only `0600` file (`LINKPULSE_CORE_TOKEN_FILE`). Prints and flushes a single-line JSON
+   * handshake `LINKPULSE_CORE_READY {...}` to stdout immediately after binding and listening.
    */
   void start();
 }  // namespace confighttp

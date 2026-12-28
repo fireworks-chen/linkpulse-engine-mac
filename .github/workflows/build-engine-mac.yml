@@ -127,30 +127,67 @@ jobs:
               except urllib.error.HTTPError as e:
                   return e.code, e.read().decode("utf-8")
 
-          # 1. Missing LINKPULSE_CORE_TOKEN must fail fast with non-zero exit
+          # 1. Missing token must fail fast with non-zero exit
           with tempfile.TemporaryDirectory() as tmpdir:
               env = os.environ.copy()
               env.pop("LINKPULSE_CORE_TOKEN", None)
+              env.pop("LINKPULSE_CORE_TOKEN_FILE", None)
               env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
-              res = subprocess.run([BIN], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+              res = subprocess.run([BIN], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
               assert res.returncode != 0, f"Expected non-zero exit without token, got {res.returncode}"
-              print(f"PASS [1/4]: Missing token rejected with exit code {res.returncode}")
+              print(f"PASS [1/6]: Missing token rejected with exit code {res.returncode}")
 
-          # 2. Full loopback IPC + Bearer + OTP + view-only + /serverinfo + clean shutdown
+          # 2. Legacy LINKPULSE_CORE_TOKEN environment variable ONLY must be rejected
           token = "a" * 64
           with tempfile.TemporaryDirectory() as tmpdir:
               env = os.environ.copy()
               env["LINKPULSE_CORE_TOKEN"] = token
+              env.pop("LINKPULSE_CORE_TOKEN_FILE", None)
+              env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
+              res = subprocess.run([BIN], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+              assert res.returncode != 0, f"Expected non-zero exit with env-only token, got {res.returncode}"
+              print(f"PASS [2/6]: Legacy env-only LINKPULSE_CORE_TOKEN rejected with exit code {res.returncode}")
+
+          # 3. Permissive (0644) LINKPULSE_CORE_TOKEN_FILE must be rejected
+          with tempfile.TemporaryDirectory() as tmpdir:
+              bad_tok_file = os.path.join(tmpdir, "bad.secret")
+              with open(bad_tok_file, "w", encoding="utf-8") as f:
+                  f.write(token)
+              os.chmod(bad_tok_file, 0o644)
+              env = os.environ.copy()
+              env.pop("LINKPULSE_CORE_TOKEN", None)
+              env["LINKPULSE_CORE_TOKEN_FILE"] = bad_tok_file
+              env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
+              res = subprocess.run([BIN], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+              assert res.returncode != 0, f"Expected non-zero exit with 0644 token file, got {res.returncode}"
+              print(f"PASS [3/6]: Permissive 0644 token file rejected with exit code {res.returncode}")
+
+          # 4. Full loopback IPC via hardened stdin pipe + Bearer + OTP + view-only + /serverinfo + clean shutdown
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tok_file = os.path.join(tmpdir, ".core-token-test.secret")
+              fd = os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  f.write(token)
+              os.chmod(tok_file, 0o600)
+
+              env = os.environ.copy()
+              env.pop("LINKPULSE_CORE_TOKEN", None)
+              env["LINKPULSE_CORE_TOKEN_FILE"] = tok_file
+              env["LINKPULSE_PARENT_PID"] = str(os.getpid())
               env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
               proc = subprocess.Popen(
                   [BIN],
                   env=env,
+                  stdin=subprocess.PIPE,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE,
                   text=True,
                   bufsize=1,
               )
               try:
+                  proc.stdin.write(f"LINKPULSE_CORE_TOKEN={token}\n")
+                  proc.stdin.flush()
+
                   ready = None
                   deadline = time.monotonic() + 20.0
                   while time.monotonic() < deadline:
@@ -210,11 +247,13 @@ jobs:
                       "last_sc_error_code",
                       "view_only_enforced",
                       "spki_sha256",
+                      "token_transport",
                   ):
                       assert key in health, f"Missing {key} in health: {health}"
                   assert health["active_sessions"] == 0, health
                   assert health["view_only_enforced"] is False, health
                   assert health["spki_sha256"] == expected_spki, health
+                  assert health["token_transport"] == "stdin", health
 
                   # Input mode hot toggle
                   st, body = http_req(f"{base}/internal/input-mode", method="POST", token=token, body={"view_only_enforced": True})
@@ -261,26 +300,81 @@ jobs:
                   assert "<HttpsPort>48184</HttpsPort>" in xml_body, xml_body
                   assert "<ExternalPort>48189</ExternalPort>" in xml_body, xml_body
 
-                  print("PASS [2/4]: Ready handshake, SPKI SHA-256, 401 auth, 200 health, OTP, view-only, and 48189/48184 ports verified")
+                  print("PASS [4/6]: Hardened stdin handshake, SPKI SHA-256, 401 auth, 200 health, OTP, view-only, and 48189/48184 ports verified")
 
                   # Clean shutdown via /internal/shutdown
                   st, body = http_req(f"{base}/internal/shutdown", method="POST", token=token, body={})
                   assert st == 200, body
+                  proc.stdin.close()
                   proc.wait(timeout=10)
-                  print(f"PASS [3/4]: Clean /internal/shutdown exited with code {proc.returncode}")
+              finally:
+                  if proc.stdin and not proc.stdin.closed:
+                      proc.stdin.close()
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait(timeout=5)
+
+          # 5. Ephemeral 0600 LINKPULSE_CORE_TOKEN_FILE fallback (with stdin=/dev/null)
+          file_token = "b" * 64
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tok_file = os.path.join(tmpdir, ".core-token-file-only.secret")
+              fd = os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  f.write(file_token)
+              os.chmod(tok_file, 0o600)
+
+              env = os.environ.copy()
+              env.pop("LINKPULSE_CORE_TOKEN", None)
+              env["LINKPULSE_CORE_TOKEN_FILE"] = tok_file
+              env["LINKPULSE_ENGINE_DATA_DIR"] = tmpdir
+              proc = subprocess.Popen(
+                  [BIN],
+                  env=env,
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  bufsize=1,
+              )
+              try:
+                  ready = None
+                  deadline = time.monotonic() + 20.0
+                  while time.monotonic() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
+                          if proc.poll() is not None:
+                              raise RuntimeError(f"Engine exited early ({proc.returncode}): {proc.stderr.read()}")
+                          time.sleep(0.05)
+                          continue
+                      if line.startswith("LINKPULSE_CORE_READY "):
+                          ready = json.loads(line[len("LINKPULSE_CORE_READY "):].strip())
+                          break
+                  assert ready is not None, "Timed out waiting for LINKPULSE_CORE_READY via 0600 token file"
+                  base = f"http://127.0.0.1:{ready['port']}"
+                  st, body = http_req(f"{base}/internal/health", token=file_token)
+                  assert st == 200, f"Expected 200 on /internal/health via 0600 file, got {st}: {body}"
+                  health = json.loads(body)
+                  assert health["token_transport"] == "token_file", health
+                  st, body = http_req(f"{base}/internal/shutdown", method="POST", token=file_token, body={})
+                  assert st == 200, body
+                  proc.wait(timeout=10)
+                  print(f"PASS [5/6]: 0600 LINKPULSE_CORE_TOKEN_FILE handoff & clean shutdown verified (code {proc.returncode})")
               finally:
                   if proc.poll() is None:
                       proc.kill()
                       proc.wait(timeout=5)
 
-          # 3. Parent-death watchdog test (kqueue EVFILT_PROC NOTE_EXIT)
+          # 6. Parent-death watchdog test (kqueue EVFILT_PROC NOTE_EXIT + stdin keepalive)
           with tempfile.TemporaryDirectory() as tmpdir:
               parent_script = f"""
           import os, subprocess, sys, time
           env = os.environ.copy()
-          env["LINKPULSE_CORE_TOKEN"] = "{token}"
+          env.pop("LINKPULSE_CORE_TOKEN", None)
+          env["LINKPULSE_PARENT_PID"] = str(os.getpid())
           env["LINKPULSE_ENGINE_DATA_DIR"] = {tmpdir!r}
-          p = subprocess.Popen([{BIN!r}], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+          p = subprocess.Popen([{BIN!r}], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+          p.stdin.write("LINKPULSE_CORE_TOKEN={token}\\n")
+          p.stdin.flush()
           for line in p.stdout:
               if line.startswith("LINKPULSE_CORE_READY "):
                   print("ENGINE_PID=" + str(p.pid), flush=True)
@@ -315,7 +409,7 @@ jobs:
                   elapsed_ms = (time.monotonic() - t0) * 1000.0
                   assert exited, f"Engine pid {engine_pid} did not self-destruct after parent SIGKILL!"
                   assert elapsed_ms <= 500.0, f"Engine took too long to self-destruct: {elapsed_ms:.1f} ms"
-                  print(f"PASS [4/4]: Parent-death kqueue watchdog self-destructed engine pid {engine_pid} in {elapsed_ms:.1f} ms")
+                  print(f"PASS [6/6]: Parent-death kqueue/stdin watchdog self-destructed engine pid {engine_pid} in {elapsed_ms:.1f} ms")
               finally:
                   if parent.poll() is None:
                       parent.kill()

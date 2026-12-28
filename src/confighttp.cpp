@@ -34,6 +34,7 @@
 // local includes
 #include "config.h"
 #include "confighttp.h"
+#include "core_token.h"
 #include "crypto.h"
 #include "display_device.h"
 #include "entry_handler.h"
@@ -145,14 +146,15 @@ namespace confighttp {
     platf::set_thread_name("confighttp");
     const auto shutdown_event = mail::man->event<bool>(mail::shutdown);
 
-    const char *raw_token = std::getenv("LINKPULSE_CORE_TOKEN");
-    if (raw_token == nullptr || raw_token[0] == '\0') {
-      BOOST_LOG(fatal) << "Missing required LINKPULSE_CORE_TOKEN environment variable; refusing to start headless control plane."sv;
+    const auto &tok = ::core_token::cached();
+    if (!tok.ok()) {
+      BOOST_LOG(fatal) << tok.error << "; refusing to start headless control plane."sv;
       lifetime::desired_exit_code.store(2);
       shutdown_event->raise(true);
       return;
     }
-    const std::string core_token {raw_token};
+    const std::string token_transport {::core_token::transport_name(tok.transport)};
+    const std::string core_token {tok.token};
 
     const auto cert_pem = file_handler::read_file(config::nvhttp.cert.c_str());
     const auto spki_sha256 = crypto::spki_sha256_id(cert_pem);
@@ -185,7 +187,7 @@ namespace confighttp {
     server.default_resource["DELETE"] = handle_not_found;
 
     // GET /internal/health
-    server.resource["^/internal/health$"]["GET"] = [&core_token, &spki_sha256, http_port, https_port, rtsp_port](const resp_t &response, const req_t &request) {
+    server.resource["^/internal/health$"]["GET"] = [&core_token, &token_transport, &spki_sha256, http_port, https_port, rtsp_port](const resp_t &response, const req_t &request) {
       if (!authorize(response, request, core_token)) {
         return;
       }
@@ -208,6 +210,7 @@ namespace confighttp {
         {"view_only_enforced", input::is_view_only_enforced()},
         {"display_target", display_target},
         {"encoder", "videotoolbox"},
+        {"token_transport", token_transport},
       };
 
 #ifdef __APPLE__

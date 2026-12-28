@@ -5,6 +5,7 @@
 #include "src/platform/macos/parent_watchdog.h"
 
 // standard includes
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 
 // local includes
+#include "src/core_token.h"
 #include "src/display_device.h"
 #include "src/logging.h"
 #include "src/process.h"
@@ -124,13 +126,24 @@ namespace platf::macos {
           BOOST_LOG(warning) << "parent_watchdog: kevent(EVFILT_PROC) registration failed for pid="sv << target_pid << ": "sv << std::strerror(errno);
         }
 
+        const bool watch_stdin_eof = explicit_env && core_token::cached().stdin_keepalive_available;
+        if (watch_stdin_eof) {
+          struct kevent stdin_reg {};
+          EV_SET(&stdin_reg, static_cast<uintptr_t>(STDIN_FILENO), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+          if (kevent(_kq, &stdin_reg, 1, nullptr, 0, nullptr) < 0) {
+            BOOST_LOG(warning) << "parent_watchdog: kevent(EVFILT_READ, stdin) registration failed: "sv << std::strerror(errno);
+          }
+        }
+
         // Close the TOCTOU window where parent exited before EV_ADD completed.
         if (parent_already_dead(target_pid, explicit_env)) {
           trigger_parent_exit_self_destruct(target_pid, shutdown_event);
           return;
         }
 
-        BOOST_LOG(info) << "Parent watchdog armed via kqueue(EVFILT_PROC, NOTE_EXIT) for pid="sv << target_pid;
+        BOOST_LOG(info) << "Parent watchdog armed via kqueue(EVFILT_PROC, NOTE_EXIT"sv
+                        << (watch_stdin_eof ? " + stdin EOF keepalive"sv : ""sv)
+                        << ") for pid="sv << target_pid;
 
         while (!stop.stop_requested()) {
           struct kevent ev {};
@@ -139,9 +152,29 @@ namespace platf::macos {
           timeout.tv_nsec = 50 * 1000 * 1000;  // 50 ms wake interval for clean shutdown checks
 
           const int nev = kevent(_kq, nullptr, 0, &ev, 1, &timeout);
-          if (nev > 0 && (ev.fflags & NOTE_EXIT)) {
-            trigger_parent_exit_self_destruct(target_pid, shutdown_event);
-            return;
+          if (nev > 0) {
+            if (ev.filter == EVFILT_PROC && (ev.fflags & NOTE_EXIT)) {
+              trigger_parent_exit_self_destruct(target_pid, shutdown_event);
+              return;
+            }
+            if (watch_stdin_eof && ev.filter == EVFILT_READ) {
+              if (shutdown_event && shutdown_event->peek()) {
+                return;
+              }
+              if (ev.data > 0) {
+                char drain[256];
+                const auto to_read = std::min<std::size_t>(sizeof(drain), static_cast<std::size_t>(ev.data));
+                const ssize_t n = read(STDIN_FILENO, drain, to_read);
+                if (n == 0) {
+                  trigger_parent_exit_self_destruct(target_pid, shutdown_event);
+                  return;
+                }
+              }
+              if ((ev.flags & EV_EOF) != 0) {
+                trigger_parent_exit_self_destruct(target_pid, shutdown_event);
+                return;
+              }
+            }
           }
           if (nev < 0 && errno != EINTR) {
             BOOST_LOG(warning) << "parent_watchdog: kevent wait failed: "sv << std::strerror(errno);

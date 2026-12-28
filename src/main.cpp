@@ -34,6 +34,7 @@
 
 // local includes
 #include "confighttp.h"
+#include "core_token.h"
 #include "display_device.h"
 #include "entry_handler.h"
 #include "globals.h"
@@ -269,6 +270,17 @@ int main(int argc, char *argv[]) {
     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
   }
 
+#ifdef __APPLE__
+  {
+    const auto &tok = core_token::init();
+    if (!tok.ok()) {
+      BOOST_LOG(fatal) << tok.error << "; refusing to start."sv;
+      return 2;
+    }
+    BOOST_LOG(info) << "Resolved hardened LinkPulse core token via "sv << core_token::transport_name(tok.transport);
+  }
+#endif
+
 #ifdef _WIN32
   config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
 #endif
@@ -464,13 +476,6 @@ int main(int argc, char *argv[]) {
 
     return -1;
   }
-
-#ifdef __APPLE__
-  if (const char *core_token = std::getenv("LINKPULSE_CORE_TOKEN"); core_token == nullptr || core_token[0] == '\0') {
-    BOOST_LOG(fatal) << "Missing required LINKPULSE_CORE_TOKEN environment variable; refusing to start."sv;
-    return 2;
-  }
-#endif
 
   std::unique_ptr<platf::deinit_t> mDNS;
   auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {
