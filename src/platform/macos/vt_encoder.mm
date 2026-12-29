@@ -26,6 +26,9 @@
 // local includes
 #include "src/logging.h"
 #include "src/platform/macos/av_img_t.h"
+#ifdef LINKPULSE_MAC_FPS_TELEMETRY
+  #include "src/platform/macos/engine_telemetry.h"
+#endif
 #include "src/platform/macos/vt_encoder.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -548,6 +551,9 @@ namespace {
       if (prepare_status != noErr) {
         BOOST_LOG(warning) << "VTCompressionSessionPrepareToEncodeFrames failed: "sv << prepare_status;
       }
+#ifdef LINKPULSE_MAC_FPS_TELEMETRY
+      platf::macos_telemetry::fps::record_vt_session_init();
+#endif
       return true;
     }
 
@@ -607,6 +613,9 @@ namespace {
       if (encode_status != noErr) {
         BOOST_LOG(error) << "VTCompressionSessionEncodeFrame failed: "sv << encode_status;
       } else if (info_flags & kVTEncodeInfo_FrameDropped) {
+#ifdef LINKPULSE_MAC_FPS_TELEMETRY
+        platf::macos_telemetry::fps::record_vt_submit_drop();
+#endif
         BOOST_LOG(error) << "VideoToolbox dropped a frame during submission"sv;
       }
       return tracker->submitted(frame, encode_status == noErr && !(info_flags & kVTEncodeInfo_FrameDropped), 1s);
@@ -638,6 +647,9 @@ namespace {
       if ((flags & kVTEncodeInfo_FrameDropped) || !sample_buffer) {
         // A dropped frame would leave a gap in the frame index sequence, which the
         // client treats as fatal, so the session is torn down and recreated instead.
+#ifdef LINKPULSE_MAC_FPS_TELEMETRY
+        platf::macos_telemetry::fps::record_vt_callback_drop();
+#endif
         BOOST_LOG(error) << "VideoToolbox dropped a frame"sv;
         return std::nullopt;
       }

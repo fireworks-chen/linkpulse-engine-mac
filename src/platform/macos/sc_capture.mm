@@ -220,6 +220,10 @@ API_AVAILABLE(macos(14.0))
 
     BOOL shouldSignal = self.latestSampleBuffer == NULL;
 
+#ifdef LINKPULSE_MAC_FPS_TELEMETRY
+    platf::macos_telemetry::fps::record_sck_arrival(!shouldSignal);
+#endif
+
     [self clearLatestSampleBuffer];
     self.latestSampleBuffer = (CMSampleBufferRef) CFRetain(sampleBuffer);
 

@@ -1377,4 +1377,39 @@ TEST(VTFrameTracker, TreatsAZeroLimitAsOneFrameInFlight) {
                         std::chrono::milliseconds(0)),
             nullptr);
 }
+
+TEST(AVPixelBuffer, DefersCpuLockUntilDataIsRequested) {
+  const void *keys[] = {kCVPixelBufferIOSurfacePropertiesKey};
+  cf_ptr<CFDictionaryRef> empty {CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)};
+  const void *values[] = {empty.get()};
+  cf_ptr<CFDictionaryRef> attributes {CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)};
+
+  CVPixelBufferRef raw_pixel_buffer = nullptr;
+  // Use non-planar 32BGRA so CVPixelBufferGetBaseAddress() is guaranteed non-null once locked.
+  ASSERT_EQ(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA, attributes.get(), &raw_pixel_buffer), kCVReturnSuccess);
+  cf_ptr<CVPixelBufferRef> pixel_buffer {raw_pixel_buffer};
+
+  CMVideoFormatDescriptionRef raw_format = nullptr;
+  ASSERT_EQ(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, raw_pixel_buffer, &raw_format), noErr);
+  cf_ptr<CMFormatDescriptionRef> format {raw_format};
+
+  CMSampleTimingInfo timing {kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid};
+  CMSampleBufferRef raw_sample = nullptr;
+  ASSERT_EQ(CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, raw_pixel_buffer, raw_format, &timing, &raw_sample), noErr);
+  cf_ptr<CMSampleBufferRef> sample {raw_sample};
+
+  platf::av_pixel_buf_t wrapped {raw_sample};
+  EXPECT_EQ(wrapped.buf, raw_pixel_buffer);
+  EXPECT_FALSE(wrapped.is_cpu_locked());
+
+  const auto *first_ptr = wrapped.data();
+  EXPECT_NE(first_ptr, nullptr);
+  EXPECT_TRUE(wrapped.is_cpu_locked());
+  EXPECT_EQ(wrapped.data(), first_ptr);
+
+  platf::av_pixel_buf_t null_wrapped {nullptr};
+  EXPECT_EQ(null_wrapped.buf, nullptr);
+  EXPECT_EQ(null_wrapped.data(), nullptr);
+  EXPECT_FALSE(null_wrapped.is_cpu_locked());
+}
 #endif

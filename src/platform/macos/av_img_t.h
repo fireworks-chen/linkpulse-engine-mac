@@ -4,6 +4,13 @@
  */
 #pragma once
 
+// standard includes
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <utility>
+
 // platform includes
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -42,32 +49,61 @@ namespace platf {
 
     // Constructor
     /**
-     * @brief Lock the sample buffer's pixel buffer for read-only access.
+     * @brief Extract the sample buffer's pixel buffer without locking its CPU base address.
+     *
+     * VideoToolbox encodes directly from the GPU/IOSurface-backed pixel buffer, so
+     * CPU read locking is deferred lazily until `data()` is explicitly called.
      *
      * @param sb Sample buffer that owns the image data.
      */
     explicit av_pixel_buf_t(CMSampleBufferRef sb):
-        buf(
-          CMSampleBufferGetImageBuffer(sb)
-        ) {
-      CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+        buf(sb != nullptr ? CMSampleBufferGetImageBuffer(sb) : nullptr) {
+    }
+
+    av_pixel_buf_t(const av_pixel_buf_t &) = delete;
+    av_pixel_buf_t &operator=(const av_pixel_buf_t &) = delete;
+    av_pixel_buf_t(av_pixel_buf_t &&) = delete;
+    av_pixel_buf_t &operator=(av_pixel_buf_t &&) = delete;
+
+    /**
+     * @brief Lazily lock the Core Video pixel buffer for read-only CPU access and return its base address.
+     *
+     * @return Pointer to the first byte of image data in the pixel buffer, or `nullptr` if unavailable or locking failed.
+     */
+    [[nodiscard]] std::uint8_t *data() const {
+      if (buf == nullptr) {
+        return nullptr;
+      }
+      std::call_once(lock_once, [this]() {
+        if (CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+          locked.store(true, std::memory_order_release);
+        }
+      });
+      if (!locked.load(std::memory_order_acquire)) {
+        return nullptr;
+      }
+      return static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddress(buf));
     }
 
     /**
-     * @brief Return the base address of the locked Core Video pixel buffer.
+     * @brief Report whether the pixel buffer currently holds a read-only CPU base-address lock.
      *
-     * @return Pointer to the first byte of image data in the pixel buffer.
+     * @return `true` once `data()` has successfully locked the buffer.
      */
-    [[nodiscard]] uint8_t *data() const {
-      return static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buf));
+    [[nodiscard]] bool is_cpu_locked() const noexcept {
+      return locked.load(std::memory_order_acquire);
     }
 
     // Destructor
     ~av_pixel_buf_t() {
-      if (buf != nullptr) {
+      if (buf != nullptr && locked.load(std::memory_order_acquire)) {
         CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
       }
     }
+
+  private:
+    mutable std::once_flag lock_once;  ///< Guards one-time lazy read-only CPU lock.
+    mutable std::atomic<bool> locked {false};  ///< Set only when `CVPixelBufferLockBaseAddress` succeeded.
   };
 
   /**

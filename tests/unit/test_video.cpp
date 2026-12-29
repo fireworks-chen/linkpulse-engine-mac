@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -765,4 +766,79 @@ TEST_F(FrameTimestampQueueTest, ConsumesEntriesOnce) {
 
   EXPECT_EQ(ts(1), video::match_frame_timestamp(queue, 1));
   EXPECT_EQ(std::nullopt, video::match_frame_timestamp(queue, 1));
+}
+
+TEST(EncodeDeadlineTest, MinimumFrameIntervalDefaultsToHalfStreamFps) {
+  using namespace std::chrono_literals;
+  const auto interval_60 = video::minimum_frame_interval(0.0, 60);
+  EXPECT_GE(interval_60, 33ms);
+  EXPECT_LE(interval_60, 34ms);
+
+  // Odd stream FPS uses floating-point halving (59 / 2 = 29.5 fps, not integer 29).
+  const auto interval_59 = video::minimum_frame_interval(0.0, 59);
+  EXPECT_GT(interval_59, interval_60);
+  EXPECT_LT(interval_59, 34ms);
+
+  const auto interval_120 = video::minimum_frame_interval(0.0, 120);
+  EXPECT_GE(interval_120, 16ms);
+  EXPECT_LE(interval_120, 17ms);
+
+  const auto explicit_60 = video::minimum_frame_interval(60.0, 60);
+  EXPECT_EQ(explicit_60, interval_120);
+}
+
+TEST(EncodeDeadlineTest, MinimumFrameIntervalGuardsInvalidAndExtremeRates) {
+  using namespace std::chrono_literals;
+  EXPECT_EQ(video::minimum_frame_interval(0.0, 0), 1s);
+  EXPECT_EQ(video::minimum_frame_interval(0.0, -60), 1s);
+  EXPECT_EQ(video::minimum_frame_interval(std::numeric_limits<double>::quiet_NaN(), 0), 1s);
+  EXPECT_EQ(video::minimum_frame_interval(std::numeric_limits<double>::infinity(), 60), video::minimum_frame_interval(0.0, 60));
+  EXPECT_EQ(video::minimum_frame_interval(-std::numeric_limits<double>::infinity(), 60), video::minimum_frame_interval(0.0, 60));
+  EXPECT_EQ(video::minimum_frame_interval(-10.0, 60), video::minimum_frame_interval(0.0, 60));
+  EXPECT_EQ(video::minimum_frame_interval(1e9, 60), 1ms);
+  EXPECT_EQ(video::minimum_frame_interval(1e-9, 60), 10s);
+}
+
+TEST(EncodeDeadlineTest, AdvanceFrameDeadlineResetsOnCapturedFrame) {
+  using namespace std::chrono_literals;
+  const auto t0 = std::chrono::steady_clock::time_point {1000ms};
+  const auto interval = video::minimum_frame_interval(0.0, 60);
+  const auto now = t0 + 12ms;
+
+  EXPECT_EQ(video::advance_frame_deadline(t0 + interval, now, interval, true), now + interval);
+}
+
+TEST(EncodeDeadlineTest, AdvanceFrameDeadlineHoldsCadenceWithoutDriftOnDuplicates) {
+  using namespace std::chrono_literals;
+  const auto t0 = std::chrono::steady_clock::time_point {1000ms};
+  const auto interval = video::minimum_frame_interval(0.0, 60);
+  auto deadline = t0 + interval;
+
+  // Simulate 30 idle duplicate cycles where each wake + encode finishes 1.5ms after the deadline.
+  for (int i = 0; i < 30; ++i) {
+    const auto now = deadline + 1500us;
+    deadline = video::advance_frame_deadline(deadline, now, interval, false);
+  }
+
+  EXPECT_EQ(deadline, t0 + 31 * interval);
+}
+
+TEST(EncodeDeadlineTest, AdvanceFrameDeadlineSkipsMissedPeriodsWithoutBurst) {
+  using namespace std::chrono_literals;
+  const auto t0 = std::chrono::steady_clock::time_point {1000ms};
+  const auto interval = std::chrono::steady_clock::duration {33ms};
+  const auto current_deadline = t0 + interval;
+
+  // Exact boundary: finishing right on current_deadline advances cleanly by 1 period.
+  EXPECT_EQ(video::advance_frame_deadline(current_deadline, current_deadline, interval, false), t0 + 2 * interval);
+  // Exact boundary: finishing right on next_deadline skips the already-reached slot.
+  EXPECT_EQ(video::advance_frame_deadline(current_deadline, t0 + 2 * interval, interval, false), t0 + 3 * interval);
+
+  // Simulate an encode stall that finishes 3.5 intervals after t0 (missed 2 slots).
+  const auto now = t0 + 115ms;
+
+  const auto next = video::advance_frame_deadline(current_deadline, now, interval, false);
+  EXPECT_EQ(next, t0 + 4 * interval);
+  EXPECT_GT(next, now);
+  EXPECT_LE(next, now + interval);
 }

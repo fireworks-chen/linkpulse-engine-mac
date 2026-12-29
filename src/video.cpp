@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <list>
@@ -35,6 +36,9 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+  #include "platform/macos/engine_telemetry.h"
+#endif
 #include "sync.h"
 #include "video.h"
 #include "video_capture_groups.h"
@@ -1850,6 +1854,9 @@ namespace video {
           }
         }
       }
+#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+      platf::macos_telemetry::fps::record_pool_usage(allocated_count, used_count);
+#endif
 
       // remember the timestamp of currently used count
       const auto now = std::chrono::steady_clock::now();
@@ -2070,6 +2077,44 @@ namespace video {
     }
 
     return std::nullopt;
+  }
+
+  std::chrono::steady_clock::duration minimum_frame_interval(double configured_min_fps, int stream_fps) {
+    double effective_fps = 0.0;
+    if (std::isfinite(configured_min_fps) && configured_min_fps > 0.0) {
+      effective_fps = configured_min_fps;
+    } else if (stream_fps > 0) {
+      effective_fps = static_cast<double>(stream_fps) / 2.0;
+    }
+    if (!std::isfinite(effective_fps) || effective_fps <= 0.0) {
+      effective_fps = 1.0;
+    }
+    // Floor at 0.1 fps (10s max interval) to prevent steady_clock duration overflow;
+    // cap at 1000.0 fps to match config.cpp's minimum_fps_target upper bound.
+    effective_fps = std::clamp(effective_fps, 0.1, 1000.0);
+    const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double> {1.0 / effective_fps}
+    );
+    return std::max(interval, std::chrono::steady_clock::duration {1});
+  }
+
+  std::chrono::steady_clock::time_point advance_frame_deadline(
+    std::chrono::steady_clock::time_point current_deadline,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::duration interval,
+    bool reset_from_now
+  ) {
+    // Callers pass normal steady_clock timestamps within representable range.
+    const auto safe_interval = std::max(interval, std::chrono::steady_clock::duration {1});
+    if (reset_from_now) {
+      return now + safe_interval;
+    }
+    auto next_deadline = current_deadline + safe_interval;
+    if (next_deadline <= now) {
+      const auto missed = (now - next_deadline) / safe_interval + 1;
+      next_deadline += missed * safe_interval;
+    }
+    return next_deadline;
   }
 
   /**
@@ -2774,9 +2819,10 @@ namespace video {
     });
 
     // set max frame time based on client-requested target framerate.
-    double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target : (config.framerate / 2);
-    std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << minimum_fps_target << "fps ("sv << max_frametime.count() << "ms)"sv;
+    const auto max_frametime = minimum_frame_interval(config::video.minimum_fps_target, config.framerate);
+    const double max_frametime_ms = std::chrono::duration<double, std::milli>(max_frametime).count();
+    const double effective_min_fps = 1000.0 / max_frametime_ms;
+    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << effective_min_fps << "fps ("sv << max_frametime_ms << "ms)"sv;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2793,6 +2839,8 @@ namespace video {
         return;
       }
     }
+
+    auto next_frame_deadline = std::chrono::steady_clock::now() + max_frametime;
 
     while (true) {
       bool requested_idr_frame = false;
@@ -2813,10 +2861,14 @@ namespace video {
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+      bool captured_new_frame = false;
 
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
-        if (auto img = images->pop(max_frametime)) {
+        const auto wait_now = std::chrono::steady_clock::now();
+        const auto wait_time = std::max(std::chrono::steady_clock::duration::zero(), next_frame_deadline - wait_now);
+        if (auto img = images->pop(wait_time)) {
+          captured_new_frame = true;
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
@@ -2845,6 +2897,18 @@ namespace video {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
+
+      next_frame_deadline = advance_frame_deadline(
+        next_frame_deadline,
+        std::chrono::steady_clock::now(),
+        max_frametime,
+        captured_new_frame || requested_idr_frame
+      );
+
+#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+      platf::macos_telemetry::fps::record_encoded_frame(captured_new_frame);
+      platf::macos_telemetry::fps::maybe_log_summary();
+#endif
 
       session->request_normal_frame();
 
@@ -3241,6 +3305,10 @@ namespace video {
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
 
+#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+    bool encode_session_started = false;
+#endif
+
     while (!shutdown_event->peek() && images->running()) {
       // Wait for the main capture event when the display is being reinitialized
       if (ref->reinit_event.peek()) {
@@ -3276,6 +3344,11 @@ namespace video {
         }
       }
       hdr_event->raise(std::move(hdr_info));
+
+#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+      platf::macos_telemetry::fps::record_encode_session_start(encode_session_started);
+      encode_session_started = true;
+#endif
 
       encode_run(
         frame_nr,

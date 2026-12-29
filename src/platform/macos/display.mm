@@ -114,14 +114,14 @@ namespace platf {
 
       av_img->sample_buffer = new_sample_buffer;
       av_img->pixel_buffer = new_pixel_buffer;
-      img->data = new_pixel_buffer->data();
+      // VideoToolbox encodes directly from the IOSurface-backed CVPixelBuffer on GPU;
+      // leave CPU pointer null to avoid per-frame CVPixelBufferLockBaseAddress stalls.
+      img->data = nullptr;
 
       img->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
       img->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
-      img->row_pitch = CVPixelBufferIsPlanar(new_pixel_buffer->buf) ?
-                         (int) CVPixelBufferGetBytesPerRowOfPlane(new_pixel_buffer->buf, 0) :
-                         (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
-      img->pixel_pitch = img->row_pitch / img->width;
+      img->row_pitch = 0;
+      img->pixel_pitch = 0;
       img->frame_timestamp = frame_timestamp_from_pts(sample_buffer);
 
       old_data_retainer = nullptr;

@@ -254,6 +254,39 @@ namespace video {
   std::optional<std::chrono::steady_clock::time_point> match_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t pts);
 
   /**
+   * @brief Compute the minimum-FPS frame interval as a native steady_clock duration.
+   *
+   * Uses `configured_min_fps` when positive and finite, otherwise falls back to half of
+   * `stream_fps` (matching upstream Sunshine's static-content floor). Invalid or non-positive
+   * rates fall back to 1 fps, and the returned duration is always strictly positive.
+   *
+   * @param configured_min_fps Configured `minimum_fps_target` (0 = half of stream_fps).
+   * @param stream_fps Negotiated client stream framerate.
+   * @return Positive frame interval on `std::chrono::steady_clock`.
+   */
+  std::chrono::steady_clock::duration minimum_frame_interval(double configured_min_fps, int stream_fps);
+
+  /**
+   * @brief Advance the encode loop's absolute duplicate-frame deadline after one iteration.
+   *
+   * When a new captured frame (or immediate IDR) was emitted, the deadline resets relative to
+   * `now`. When a timeout emitted a duplicate frame, the deadline advances by `interval` and
+   * skips any missed periods if `now` is already past the next slot to prevent catch-up bursts.
+   *
+   * @param current_deadline Deadline used for the wait that just finished.
+   * @param now Current steady_clock timestamp.
+   * @param interval Positive steady_clock frame interval.
+   * @param reset_from_now Whether to anchor the next deadline to `now + interval`.
+   * @return Next absolute deadline on `std::chrono::steady_clock`.
+   */
+  std::chrono::steady_clock::time_point advance_frame_deadline(
+    std::chrono::steady_clock::time_point current_deadline,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::duration interval,
+    bool reset_from_now
+  );
+
+  /**
    * @brief Pixel formats supported by one encoder backend.
    */
   struct encoder_platform_formats_t {
