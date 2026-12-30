@@ -177,6 +177,7 @@ namespace platf::vt {
       bool force_idr;  ///< Whether the frame is submitted as an IDR request.
       vt_frame_sink_t sink;  ///< Receives the encoded frame.
       std::shared_ptr<void> retained;  ///< Keeps the captured image alive until the encoder is done with it.
+      std::chrono::steady_clock::time_point submitted_at {};  ///< Submission timestamp for encode latency telemetry.
     };
 
     /**
@@ -253,7 +254,8 @@ namespace platf::vt {
     std::unique_ptr<pending_frame_t> take(const void *source_frame_refcon, bool &was_oldest);
 
     std::size_t max_frames_in_flight;  ///< Most frames submitted and not yet returned by the encoder.
-    std::mutex mutex;  ///< Guards the state below.
+    std::mutex sink_mutex;  ///< Serializes callback output reading, sink delivery, and teardown discard (always acquired before `mutex`).
+    std::mutex mutex;  ///< Guards the pending queue and tracker flags below.
     std::condition_variable cv;  ///< Signaled when a frame leaves the pending list or the state changes.
     std::deque<std::unique_ptr<pending_frame_t>> pending;  ///< Submitted frames, oldest first.
     bool failed = false;  ///< Whether a frame failed; later submissions and outputs are refused.

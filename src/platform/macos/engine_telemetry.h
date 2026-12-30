@@ -5,17 +5,20 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 
 #ifdef LINKPULSE_MAC_FPS_TELEMETRY
-  #include <chrono>
-
   #include <boost/log/sources/record_ostream.hpp>
   #include <boost/log/sources/severity_logger.hpp>
 
   #include "src/logging.h"
+#endif
+
+#ifndef LINKPULSE_ENGINE_GIT_REV
+  #define LINKPULSE_ENGINE_GIT_REV "unknown"
 #endif
 
 namespace platf::macos_telemetry {
@@ -36,6 +39,136 @@ namespace platf::macos_telemetry {
   inline std::atomic<int> audio_state {static_cast<int>(audio_state_e::idle)};
   inline std::atomic<bool> audio_degraded {false};
   inline std::atomic<std::int64_t> last_sc_error_code {0};
+
+  // Always-on lightweight atomic streaming metrics exposed via GET /internal/health.
+  inline std::atomic<std::uint64_t> vt_drop_count {0};
+  inline std::atomic<std::uint64_t> enobufs_drop_count {0};
+  inline std::atomic<std::uint64_t> capture_age_us_ewma {0};
+  inline std::atomic<std::uint64_t> encode_us_ewma {0};
+  inline std::atomic<std::uint64_t> pacer_us_ewma {0};
+
+  inline std::atomic<std::int64_t> fps_window_start_ns {0};
+  inline std::atomic<std::uint64_t> fps_window_capture_frames {0};
+  inline std::atomic<std::uint64_t> fps_window_duplicate_frames {0};
+  inline std::atomic<std::uint64_t> last_capture_fps_x100 {0};
+  inline std::atomic<std::uint64_t> last_duplicate_fps_x100 {0};
+
+  inline constexpr std::string_view engine_git_rev() noexcept {
+    return LINKPULSE_ENGINE_GIT_REV;
+  }
+
+  inline void update_ewma_us(std::atomic<std::uint64_t> &target, std::uint64_t sample_us) noexcept {
+    auto current = target.load(std::memory_order_relaxed);
+    while (true) {
+      const auto next = (current == 0) ? sample_us : ((current * 7ULL + sample_us) / 8ULL);
+      if (target.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+
+  inline void maybe_roll_fps_window(std::int64_t now_ns) noexcept {
+    auto prev_ns = fps_window_start_ns.load(std::memory_order_relaxed);
+    if (prev_ns == 0) {
+      fps_window_start_ns.compare_exchange_strong(prev_ns, now_ns, std::memory_order_relaxed);
+      return;
+    }
+    constexpr std::int64_t window_ns = 1'000'000'000LL;
+    const auto elapsed_ns = now_ns - prev_ns;
+    if (elapsed_ns < window_ns) {
+      return;
+    }
+    if (!fps_window_start_ns.compare_exchange_strong(prev_ns, now_ns, std::memory_order_acq_rel)) {
+      return;
+    }
+    const auto cap = fps_window_capture_frames.exchange(0, std::memory_order_relaxed);
+    const auto dup = fps_window_duplicate_frames.exchange(0, std::memory_order_relaxed);
+    // If idle > 3s, report 0 rather than stale rate from a previous burst.
+    if (elapsed_ns > 3'000'000'000LL) {
+      last_capture_fps_x100.store(0, std::memory_order_relaxed);
+      last_duplicate_fps_x100.store(0, std::memory_order_relaxed);
+      return;
+    }
+    const auto cap_x100 = static_cast<std::uint64_t>(
+      (static_cast<double>(cap) * 1e11) / static_cast<double>(elapsed_ns)
+    );
+    const auto dup_x100 = static_cast<std::uint64_t>(
+      (static_cast<double>(dup) * 1e11) / static_cast<double>(elapsed_ns)
+    );
+    last_capture_fps_x100.store(cap_x100, std::memory_order_relaxed);
+    last_duplicate_fps_x100.store(dup_x100, std::memory_order_relaxed);
+  }
+
+  inline void record_frame_output(bool captured_new_frame) noexcept {
+    if (captured_new_frame) {
+      fps_window_capture_frames.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      fps_window_duplicate_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()
+    )
+                          .count();
+    maybe_roll_fps_window(now_ns);
+  }
+
+  inline void record_capture_age_us(std::uint64_t age_us) noexcept {
+    update_ewma_us(capture_age_us_ewma, age_us);
+  }
+
+  inline void record_encode_duration_us(std::uint64_t encode_us) noexcept {
+    update_ewma_us(encode_us_ewma, encode_us);
+  }
+
+  inline void record_pacer_duration_us(std::uint64_t pacer_us) noexcept {
+    update_ewma_us(pacer_us_ewma, pacer_us);
+  }
+
+  inline void record_vt_drop() noexcept {
+    vt_drop_count.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  inline void record_enobufs_drop(std::uint64_t count = 1) noexcept {
+    enobufs_drop_count.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  inline void reset_stream_metrics() noexcept {
+    fps_window_start_ns.store(0, std::memory_order_relaxed);
+    fps_window_capture_frames.store(0, std::memory_order_relaxed);
+    fps_window_duplicate_frames.store(0, std::memory_order_relaxed);
+    last_capture_fps_x100.store(0, std::memory_order_relaxed);
+    last_duplicate_fps_x100.store(0, std::memory_order_relaxed);
+    capture_age_us_ewma.store(0, std::memory_order_relaxed);
+    encode_us_ewma.store(0, std::memory_order_relaxed);
+    pacer_us_ewma.store(0, std::memory_order_relaxed);
+  }
+
+  struct health_metrics_snapshot_t {
+    double capture_fps = 0.0;
+    double duplicate_fps = 0.0;
+    std::uint64_t vt_drops = 0;
+    std::uint64_t enobufs_drops = 0;
+    double capture_age_ms = 0.0;
+    double encode_ms = 0.0;
+    double pacer_ms = 0.0;
+  };
+
+  inline health_metrics_snapshot_t snapshot_health_metrics() noexcept {
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()
+    )
+                          .count();
+    maybe_roll_fps_window(now_ns);
+    return health_metrics_snapshot_t {
+      static_cast<double>(last_capture_fps_x100.load(std::memory_order_relaxed)) / 100.0,
+      static_cast<double>(last_duplicate_fps_x100.load(std::memory_order_relaxed)) / 100.0,
+      vt_drop_count.load(std::memory_order_relaxed),
+      enobufs_drop_count.load(std::memory_order_relaxed),
+      static_cast<double>(capture_age_us_ewma.load(std::memory_order_relaxed)) / 1000.0,
+      static_cast<double>(encode_us_ewma.load(std::memory_order_relaxed)) / 1000.0,
+      static_cast<double>(pacer_us_ewma.load(std::memory_order_relaxed)) / 1000.0,
+    };
+  }
 
   inline void set_video_state(video_state_e state) noexcept {
     video_state.store(static_cast<int>(state), std::memory_order_relaxed);

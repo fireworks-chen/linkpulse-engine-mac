@@ -214,17 +214,34 @@ namespace confighttp {
       };
 
 #ifdef __APPLE__
+      const auto metrics = platf::macos_telemetry::snapshot_health_metrics();
+      body["engine_git_rev"] = std::string {platf::macos_telemetry::engine_git_rev()};
       body["video_state"] = std::string {platf::macos_telemetry::video_state_name()};
       body["audio_state"] = std::string {platf::macos_telemetry::audio_state_name()};
       body["audio_degraded"] = platf::macos_telemetry::audio_degraded.load(std::memory_order_relaxed);
       body["last_sc_error_code"] = platf::macos_telemetry::last_sc_error_code.load(std::memory_order_relaxed);
       body["screen_recording_granted"] = platf::is_screen_capture_allowed();
       body["accessibility_granted"] = platf::is_accessibility_allowed();
+      body["capture_fps"] = metrics.capture_fps;
+      body["duplicate_fps"] = metrics.duplicate_fps;
+      body["vt_drop_count"] = metrics.vt_drops;
+      body["enobufs_drop_count"] = metrics.enobufs_drops;
+      body["capture_age_ms"] = metrics.capture_age_ms;
+      body["encode_ms"] = metrics.encode_ms;
+      body["pacer_ms"] = metrics.pacer_ms;
 #else
+      body["engine_git_rev"] = "unknown";
       body["video_state"] = "idle";
       body["audio_state"] = "idle";
       body["audio_degraded"] = false;
       body["last_sc_error_code"] = 0;
+      body["capture_fps"] = 0.0;
+      body["duplicate_fps"] = 0.0;
+      body["vt_drop_count"] = 0;
+      body["enobufs_drop_count"] = 0;
+      body["capture_age_ms"] = 0.0;
+      body["encode_ms"] = 0.0;
+      body["pacer_ms"] = 0.0;
 #endif
 
       send_json(response, SimpleWeb::StatusCode::success_ok, body);

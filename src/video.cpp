@@ -36,7 +36,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
-#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+#ifdef __APPLE__
   #include "platform/macos/engine_telemetry.h"
 #endif
 #include "sync.h"
@@ -698,6 +698,12 @@ namespace video {
       const auto submitted = device->encode_frame(frame_index, force_idr, std::move(sink));
       force_idr = false;
       return submitted;
+    }
+
+    void prepare_for_async_teardown() override {
+      if (device) {
+        device->discard_pending_outputs();
+      }
     }
 
   private:
@@ -1615,7 +1621,7 @@ namespace video {
     },
     {},  // MPEG-2
     {},  // H.263+
-    PARALLEL_ENCODING
+    PARALLEL_ENCODING | ASYNC_TEARDOWN
   };
 #endif
 
@@ -1895,6 +1901,20 @@ namespace video {
 
     auto pull_free_image_callback = [&capture_ctx_queue, &imgs, &disp, &trim_imgs](std::shared_ptr<platf::img_t> &img_out) {
       img_out.reset();
+      if (!capture_ctx_queue->running()) {
+        return false;
+      }
+      // Ephemeral capture backends (e.g. macOS ScreenCaptureKit) wrap OS-owned transient
+      // sample buffers rather than reusable pixel memory. Bypass the 12-slot recycling pool
+      // so idle frames immediately release their retained CMSampleBufferRef / IOSurface.
+      if (disp && disp->uses_ephemeral_images()) {
+        img_out = disp->alloc_img();
+        if (img_out) {
+          img_out->frame_timestamp.reset();
+          return true;
+        }
+        return false;
+      }
       while (capture_ctx_queue->running()) {
         // pick first allocated but unused
         for (auto it = imgs.begin(); it != imgs.end(); it++) {
@@ -2115,6 +2135,47 @@ namespace video {
       next_deadline += missed * safe_interval;
     }
     return next_deadline;
+  }
+
+  adaptive_frame_pacing_t::adaptive_frame_pacing_t(
+    double configured_min_fps,
+    int stream_fps,
+    std::chrono::steady_clock::duration grace
+  ):
+      explicit_override {std::isfinite(configured_min_fps) && configured_min_fps > 0.0},
+      idle_interval {minimum_frame_interval(configured_min_fps, stream_fps)},
+      active_grace {std::max(grace, std::chrono::steady_clock::duration::zero())} {
+    if (explicit_override) {
+      active_interval = idle_interval;
+    } else {
+      const double active_fps = stream_fps > 0 ? std::min(static_cast<double>(stream_fps), 60.0) : 1.0;
+      active_interval = minimum_frame_interval(active_fps, stream_fps);
+    }
+  }
+
+  std::chrono::steady_clock::duration adaptive_frame_pacing_t::current_interval(
+    std::chrono::steady_clock::time_point now
+  ) const {
+    if (explicit_override) {
+      return idle_interval;
+    }
+    if (last_captured_at && now >= *last_captured_at && (now - *last_captured_at) < active_grace) {
+      return active_interval;
+    }
+    return idle_interval;
+  }
+
+  std::chrono::steady_clock::time_point adaptive_frame_pacing_t::on_frame_encoded(
+    std::chrono::steady_clock::time_point current_deadline,
+    std::chrono::steady_clock::time_point now,
+    bool captured_new_frame,
+    bool requested_idr_frame
+  ) {
+    if (captured_new_frame) {
+      last_captured_at = now;
+    }
+    const auto interval = current_interval(now);
+    return advance_frame_deadline(current_deadline, now, interval, captured_new_frame || requested_idr_frame);
   }
 
   /**
@@ -2809,6 +2870,11 @@ namespace video {
     // streaming to continue without requiring a full restart of Sunshine.
     auto fail_guard = util::fail_guard([&encoder, &session] {
       if (encoder.flags & ASYNC_TEARDOWN) {
+        if (session) {
+          // Synchronously quiesce output callbacks so no callback can reference `channel_data`
+          // after `encode_run` exits while VideoToolbox drains/invalidates asynchronously.
+          session->prepare_for_async_teardown();
+        }
         std::jthread encoder_teardown_thread {[session = std::move(session)]() mutable {
           BOOST_LOG(info) << "Starting async encoder teardown";
           session.reset();
@@ -2818,11 +2884,12 @@ namespace video {
       }
     });
 
-    // set max frame time based on client-requested target framerate.
-    const auto max_frametime = minimum_frame_interval(config::video.minimum_fps_target, config.framerate);
-    const double max_frametime_ms = std::chrono::duration<double, std::milli>(max_frametime).count();
-    const double effective_min_fps = 1000.0 / max_frametime_ms;
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << effective_min_fps << "fps ("sv << max_frametime_ms << "ms)"sv;
+    // Set adaptive duplicate-frame pacing based on configured minimum_fps_target and stream framerate.
+    adaptive_frame_pacing_t pacing {config::video.minimum_fps_target, config.framerate};
+    const double idle_frametime_ms = std::chrono::duration<double, std::milli>(pacing.idle_interval).count();
+    const double active_frametime_ms = std::chrono::duration<double, std::milli>(pacing.active_interval).count();
+    BOOST_LOG(info) << "Minimum FPS target: active ~"sv << (1000.0 / active_frametime_ms) << "fps ("sv << active_frametime_ms
+                    << "ms), idle ~"sv << (1000.0 / idle_frametime_ms) << "fps ("sv << idle_frametime_ms << "ms)"sv;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2840,7 +2907,7 @@ namespace video {
       }
     }
 
-    auto next_frame_deadline = std::chrono::steady_clock::now() + max_frametime;
+    auto next_frame_deadline = std::chrono::steady_clock::now() + pacing.idle_interval;
 
     while (true) {
       bool requested_idr_frame = false;
@@ -2862,6 +2929,11 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       bool captured_new_frame = false;
+
+      // Reinit/shutdown always preempt pacing waits.
+      if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+        break;
+      }
 
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
@@ -2893,21 +2965,34 @@ namespace video {
         break;
       }
 
+#ifdef __APPLE__
+      if (captured_new_frame && frame_timestamp) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now > *frame_timestamp) {
+          const auto age_us = std::chrono::duration_cast<std::chrono::microseconds>(now - *frame_timestamp).count();
+          platf::macos_telemetry::record_capture_age_us(static_cast<std::uint64_t>(age_us));
+        }
+      }
+#endif
+
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
 
-      next_frame_deadline = advance_frame_deadline(
+      next_frame_deadline = pacing.on_frame_encoded(
         next_frame_deadline,
         std::chrono::steady_clock::now(),
-        max_frametime,
-        captured_new_frame || requested_idr_frame
+        captured_new_frame,
+        requested_idr_frame
       );
 
-#if defined(__APPLE__) && defined(LINKPULSE_MAC_FPS_TELEMETRY)
+#ifdef __APPLE__
+      platf::macos_telemetry::record_frame_output(captured_new_frame);
+  #ifdef LINKPULSE_MAC_FPS_TELEMETRY
       platf::macos_telemetry::fps::record_encoded_frame(captured_new_frame);
       platf::macos_telemetry::fps::maybe_log_summary();
+  #endif
 #endif
 
       session->request_normal_frame();

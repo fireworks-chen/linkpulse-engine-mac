@@ -941,4 +941,61 @@ TEST(SCCaptureLoop, FailedCursorUpdateWakesCaptureForReinitialization) {
     [capture stopCapture];
   }
 }
+
+TEST(SCCaptureLoop, PollTimeoutDoesNotCallPullFreeImageCallback) {
+  using event_e = fake_frame_source_t::event_e;
+  fake_frame_source_t source;
+  source.events = {event_e::timeout, event_e::timeout, event_e::frame};
+  platf::sckit::backend_policy_t policy;
+  std::atomic<bool> cursor {true};
+  int pull_calls = 0;
+  std::vector<bool> pushed;
+
+  const auto status = platf::sckit::run_capture_loop(
+    source,
+    policy,
+    [&pushed](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+      if (!frame_captured) {
+        EXPECT_EQ(img, nullptr);
+      }
+      pushed.push_back(frame_captured);
+      return pushed.size() < 3;
+    },
+    [&pull_calls](std::shared_ptr<platf::img_t> &img_out) {
+      ++pull_calls;
+      img_out = std::make_shared<test_img_t>();
+      return true;
+    },
+    [](CMSampleBufferRef, platf::img_t *) {
+      return true;
+    },
+    1ms,
+    cursor
+  );
+
+  EXPECT_EQ(status, platf::capture_e::ok);
+  EXPECT_EQ(pull_calls, 1);
+  EXPECT_EQ(pushed, (std::vector<bool> {false, false, true}));
+}
+
+TEST(SCCaptureLoop, CursorUpdateRetainsStreamAcrossStopAndCompletion) {
+  if (@available(macOS 14.0, *)) {
+    @autoreleasepool {
+      SCCapture *capture = [[[SCCapture alloc] init] autorelease];
+      CursorTestStream *stream = [[CursorTestStream alloc] init];
+      capture.stream = (SCStream *) stream;
+      capture.streamConfiguration = [[[SCStreamConfiguration alloc] init] autorelease];
+      capture.streamConfiguration.showsCursor = YES;
+
+      [capture updateCursorVisibility:NO];
+      EXPECT_EQ(stream.updateCount, 1);
+
+      // Stop capture while the async cursor update is still in flight; completion must not crash or fail.
+      [capture stopCapture];
+      [stream completeUpdateWithError:nil];
+      EXPECT_FALSE(capture.streamFailed);
+      [stream release];
+    }
+  }
+}
 #endif

@@ -91,7 +91,7 @@ typedef struct {
 @property (nonatomic, assign) BOOL hostAudioEnabled;
 
 - (int)setupSystemTap:(UInt32)sampleRate frameSize:(UInt32)frameSize channels:(UInt8)channels;
-- (void)initializeAudioBuffer:(UInt8)channels;
+- (BOOL)initializeAudioBuffer:(UInt8)channels;
 - (void)cleanupAudioBuffer;
 - (uint64_t)takeDroppedBytes;
 - (void)cleanupSystemTapContext:(nullable id)tapDescription;

@@ -4,6 +4,9 @@
  */
 #import "sc_capture.h"
 
+// standard includes
+#include <atomic>
+
 // local includes
 #include "src/logging.h"
 #include "src/platform/macos/engine_telemetry.h"
@@ -68,6 +71,8 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
 API_AVAILABLE(macos(14.0))
 @implementation SCCapture {
   BOOL _updatingCursor;  ///< Whether a cursor configuration update is in flight.
+  dispatch_queue_t _sampleQueue;  ///< Dedicated QOS_CLASS_USER_INTERACTIVE serial queue for SCStream frames.
+  std::atomic<int> _cachedCursorState;  ///< Fast-path cursor state (-1 = unknown/in-flight, 0 = hidden, 1 = visible).
 }
 
 + (BOOL)isAvailable {
@@ -107,9 +112,31 @@ API_AVAILABLE(macos(14.0))
   return nil;
 }
 
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _cachedCursorState.store(-1, std::memory_order_relaxed);
+  }
+  return self;
+}
+
+- (dispatch_queue_t)ensureSampleQueue {
+  @synchronized(self) {
+    if (!_sampleQueue) {
+      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL,
+        QOS_CLASS_USER_INTERACTIVE,
+        0
+      );
+      _sampleQueue = dispatch_queue_create("com.linkpulse.sck.sample", attr);
+    }
+    return _sampleQueue;
+  }
+}
+
 - (instancetype)initWithDisplay:(CGDirectDisplayID)displayID
                       frameRate:(int)frameRate {
-  self = [super init];
+  self = [self init];
   if (self) {
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
 
@@ -144,6 +171,10 @@ API_AVAILABLE(macos(14.0))
 - (void)dealloc {
   [self stopCapture];
   self.shareableContent = nil;
+  if (_sampleQueue) {
+    dispatch_release(_sampleQueue);
+    _sampleQueue = NULL;
+  }
 
   [super dealloc];
 }
@@ -288,7 +319,8 @@ API_AVAILABLE(macos(14.0))
 - (SCStream *)startConfiguredStream {
   SCStream *stream = [[SCStream alloc] initWithFilter:self.contentFilter configuration:self.streamConfiguration delegate:self];
   NSError *output_error = nil;
-  if (!stream || ![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:nil error:&output_error]) {
+  dispatch_queue_t sample_queue = [self ensureSampleQueue];
+  if (!stream || ![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:sample_queue error:&output_error]) {
     if (output_error) {
       platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(output_error.code));
     }
@@ -354,6 +386,7 @@ API_AVAILABLE(macos(14.0))
     config.height = self.frameHeight;
     config.pixelFormat = self.pixelFormat;
     config.showsCursor = visible;
+    _cachedCursorState.store(visible ? 1 : 0, std::memory_order_release);
     config.captureResolution = SCCaptureResolutionBest;
     config.preservesAspectRatio = YES;
     if (@available(macOS 15.0, *)) {
@@ -429,21 +462,36 @@ API_AVAILABLE(macos(14.0))
 }
 
 - (void)updateCursorVisibility:(BOOL)visible {
-  SCStream *stream = self.stream;
+  const int target = visible ? 1 : 0;
+  if (_cachedCursorState.load(std::memory_order_acquire) == target) {
+    return;
+  }
+
+  SCStream *stream = nil;
+  SCStreamConfiguration *config = nil;
   @synchronized(self) {
     // Coalesce requests: SCStream rejects overlapping configuration updates, and the capture
     // loop re-reads the flag after every completion, so only the in-flight value matters.
-    if (!stream || self.streamFailed || _updatingCursor || self.streamConfiguration.showsCursor == visible) {
+    if (self.stopping || !self.stream || !self.streamConfiguration || self.streamFailed || _updatingCursor) {
+      return;
+    }
+    if (self.streamConfiguration.showsCursor == visible) {
+      _cachedCursorState.store(target, std::memory_order_release);
       return;
     }
 
     self.streamConfiguration.showsCursor = visible;
     _updatingCursor = YES;
+    _cachedCursorState.store(-1, std::memory_order_release);
+    // Retain both stream and configuration while locked so a concurrent stopCapture
+    // cannot deallocate them under MRC before updateConfiguration: and its completion run.
+    stream = [self.stream retain];
+    config = [self.streamConfiguration retain];
   }
 
   // Keep capturing while the update is in flight: updateConfiguration: is asynchronous and
   // blocking here would stall frame delivery.
-  [stream updateConfiguration:self.streamConfiguration
+  [stream updateConfiguration:config
             completionHandler:^(NSError *update_error) {
               @synchronized(self) {
                 if (self.stream != stream) {
@@ -454,6 +502,7 @@ API_AVAILABLE(macos(14.0))
 
                 _updatingCursor = NO;
                 if (update_error) {
+                  _cachedCursorState.store(-1, std::memory_order_release);
                   platf::macos_telemetry::record_sc_error(static_cast<std::int64_t>(update_error.code));
                   platf::macos_telemetry::set_video_state(platf::macos_telemetry::video_state_e::error);
                   BOOST_LOG(error) << "SCCapture failed to update cursor visibility (code "sv << update_error.code << "): "sv << error_description(update_error);
@@ -461,9 +510,13 @@ API_AVAILABLE(macos(14.0))
                   if (self.frameSignal) {
                     dispatch_semaphore_signal(self.frameSignal);
                   }
+                } else {
+                  _cachedCursorState.store(target, std::memory_order_release);
                 }
               }
             }];
+  [config release];
+  [stream release];
 }
 
 - (CMSampleBufferRef)copyLatestSampleBuffer {
@@ -515,6 +568,8 @@ API_AVAILABLE(macos(14.0))
 
   @synchronized(self) {
     self.stopping = YES;
+    _updatingCursor = NO;
+    _cachedCursorState.store(-1, std::memory_order_release);
 
     stream = [self.stream retain];
     self.stream = nil;

@@ -382,6 +382,14 @@ int main(int argc, char *argv[]) {
 #endif
 
   task_pool.start(1);
+#ifdef __APPLE__
+  // Remote mouse/keyboard input packets dispatch on this single-threaded task pool;
+  // elevate its QoS so macOS Low Power Mode does not stall CGEventPost on E-cores.
+  task_pool.push([]() {
+    platf::set_thread_name("task_pool");
+    platf::adjust_thread_priority(platf::thread_priority_e::high);
+  });
+#endif
 
   // Create signal handler after logging has been initialized
   auto shutdown_event = mail::man->event<bool>(mail::shutdown);

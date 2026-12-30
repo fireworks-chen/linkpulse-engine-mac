@@ -15,6 +15,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 // lib includes
@@ -23,6 +24,7 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
+#include <openssl/ssl.h>
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
@@ -65,6 +67,129 @@ namespace nvhttp {
   std::mutex &client_auth_mutex() {
     static std::mutex mutex;
     return mutex;
+  }
+
+  /**
+   * @brief Per-TLS-connection verified client identity bound to the connection's `SSL *`.
+   *
+   * Stored via `SSL_set_ex_data` so its lifetime matches the exact OpenSSL connection object,
+   * and indexed by active TCP `(local_endpoint, remote_endpoint)` 4-tuple for lock-safe lookup
+   * from HTTP handlers without cross-connection race contamination.
+   */
+  struct verified_client_identity_t {
+    std::string cert;
+    std::string name;
+    std::string endpoint_key;
+  };
+
+  struct verified_client_registry_t {
+    std::mutex mutex;
+    std::unordered_map<std::string, const verified_client_identity_t *> active_by_endpoint;
+  };
+
+  verified_client_registry_t &verified_client_registry() {
+    static verified_client_registry_t registry;
+    return registry;
+  }
+
+  std::string make_endpoint_key(
+    const boost::asio::ip::tcp::endpoint &local_ep,
+    const boost::asio::ip::tcp::endpoint &remote_ep
+  ) {
+    return std::format(
+      "{}:{}|:{}:{}",
+      local_ep.address().to_string(),
+      local_ep.port(),
+      remote_ep.address().to_string(),
+      remote_ep.port()
+    );
+  }
+
+  void free_verified_client_identity(void * /*parent*/, void *ptr, CRYPTO_EX_DATA * /*ad*/, int /*idx*/, long /*argl*/, void * /*argp*/) {
+    auto *identity = static_cast<verified_client_identity_t *>(ptr);
+    if (!identity) {
+      return;
+    }
+    if (!identity->endpoint_key.empty()) {
+      auto &reg = verified_client_registry();
+      std::lock_guard lock {reg.mutex};
+      if (const auto it = reg.active_by_endpoint.find(identity->endpoint_key);
+          it != reg.active_by_endpoint.end() && it->second == identity) {
+        reg.active_by_endpoint.erase(it);
+      }
+    }
+    delete identity;
+  }
+
+  int verified_client_ex_index() {
+    static const int index = SSL_get_ex_new_index(
+      0,
+      nullptr,
+      nullptr,
+      nullptr,
+      free_verified_client_identity
+    );
+    return index;
+  }
+
+  void attach_verified_client_identity(SSL *ssl, std::string cert, std::string name) {
+    if (!ssl) {
+      return;
+    }
+    const int idx = verified_client_ex_index();
+    if (idx < 0) {
+      return;
+    }
+    if (auto *existing = static_cast<verified_client_identity_t *>(SSL_get_ex_data(ssl, idx))) {
+      free_verified_client_identity(nullptr, existing, nullptr, idx, 0, nullptr);
+      SSL_set_ex_data(ssl, idx, nullptr);
+    }
+    auto *identity = new verified_client_identity_t {std::move(cert), std::move(name), {}};
+    if (SSL_set_ex_data(ssl, idx, identity) != 1) {
+      delete identity;
+    }
+  }
+
+  void bind_verified_client_endpoint(
+    SSL *ssl,
+    const boost::asio::ip::tcp::endpoint &local_ep,
+    const boost::asio::ip::tcp::endpoint &remote_ep
+  ) {
+    if (!ssl) {
+      return;
+    }
+    const int idx = verified_client_ex_index();
+    if (idx < 0) {
+      return;
+    }
+    auto *identity = static_cast<verified_client_identity_t *>(SSL_get_ex_data(ssl, idx));
+    if (!identity) {
+      return;
+    }
+    auto key = make_endpoint_key(local_ep, remote_ep);
+    auto &reg = verified_client_registry();
+    std::lock_guard lock {reg.mutex};
+    if (!identity->endpoint_key.empty()) {
+      if (const auto old_it = reg.active_by_endpoint.find(identity->endpoint_key);
+          old_it != reg.active_by_endpoint.end() && old_it->second == identity) {
+        reg.active_by_endpoint.erase(old_it);
+      }
+    }
+    identity->endpoint_key = std::move(key);
+    reg.active_by_endpoint[identity->endpoint_key] = identity;
+  }
+
+  std::pair<std::string, std::string> lookup_verified_client_identity(
+    const boost::asio::ip::tcp::endpoint &local_ep,
+    const boost::asio::ip::tcp::endpoint &remote_ep
+  ) {
+    const auto key = make_endpoint_key(local_ep, remote_ep);
+    auto &reg = verified_client_registry();
+    std::lock_guard lock {reg.mutex};
+    if (const auto it = reg.active_by_endpoint.find(key); it != reg.active_by_endpoint.end() && it->second) {
+      return {it->second->cert, it->second->name};
+    }
+    return {};
   }
 
   /**
@@ -116,9 +241,17 @@ namespace nvhttp {
      */
     void handle_handshake(const std::shared_ptr<Session> &session, const SimpleWeb::error_code &ec) {
       if (!ec) {
-        if (verify && !verify(session->connection->socket->native_handle())) {
+        SSL *ssl = session->connection->socket->native_handle();
+        if (verify && !verify(ssl)) {
           this->write(session, on_verify_failed);
         } else {
+          SimpleWeb::error_code local_ec;
+          SimpleWeb::error_code remote_ec;
+          const auto local_ep = session->connection->socket->lowest_layer().local_endpoint(local_ec);
+          const auto remote_ep = session->connection->socket->lowest_layer().remote_endpoint(remote_ec);
+          if (!local_ec && !remote_ec) {
+            bind_verified_client_endpoint(ssl, local_ep, remote_ep);
+          }
           this->read(session);
         }
       } else if (this->on_error) {
@@ -241,10 +374,6 @@ namespace nvhttp {
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
-
-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -533,7 +662,12 @@ namespace nvhttp {
    * @param args Arguments forwarded to the callable or parser.
    * @return Constructed launch session object.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(
+    bool host_audio,
+    const args_t &args,
+    const std::string &client_cert = {},
+    const std::string &client_name = {}
+  ) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -581,8 +715,8 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    launch_session->client_cert = client_cert;
+    launch_session->client_name = client_name;
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -1026,11 +1160,7 @@ namespace nvhttp {
     std::ostringstream data;
 
     pt::write_xml(data, tree);
-    response->write(data.str());
-
-    *response
-      << "HTTP/1.1 404 NOT FOUND\r\n"
-      << data.str();
+    response->write(SimpleWeb::StatusCode::client_error_not_found, data.str());
 
     response->close_connection_after_response = true;
   }
@@ -1402,11 +1532,12 @@ namespace nvhttp {
     // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
       tree.put("root.mac", platf::get_mac_address(net::addr_to_normalized_string(local_endpoint.address())));
+      const auto [verified_cert, _verified_name] = lookup_verified_client_identity(local_endpoint, request->remote_endpoint());
       std::uint32_t perm = PERM_FULL_CONTROL;
       {
         std::lock_guard lock {client_auth_mutex()};
         for (const auto &named_cert : client_root.named_devices) {
-          if (named_cert.cert == last_verified_client_cert) {
+          if (!verified_cert.empty() && named_cert.cert == verified_cert) {
             perm = named_cert.perm;
             break;
           }
@@ -1645,7 +1776,8 @@ namespace nvhttp {
     }
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    const auto [verified_cert, verified_name] = lookup_verified_client_identity(request->local_endpoint(), request->remote_endpoint());
+    auto launch_session = make_launch_session(host_audio, args, verified_cert, verified_name);
 
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
@@ -1760,7 +1892,8 @@ namespace nvhttp {
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto [verified_cert, verified_name] = lookup_verified_client_identity(request->local_endpoint(), request->remote_endpoint());
+    const auto launch_session = make_launch_session(host_audio, args, verified_cert, verified_name);
 
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
@@ -1963,8 +2096,7 @@ namespace nvhttp {
         return verified;
       }
 
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
+      attach_verified_client_identity(ssl, pem, client_name);
       verified = 1;
 
       return verified;
@@ -2025,7 +2157,7 @@ namespace nvhttp {
           return;
         }
 
-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
+        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_http << ", "sv << port_https << "]: "sv << err.what();
         shutdown_event->raise(true);
         return;
       }

@@ -796,7 +796,7 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    0  // minimum_fps_target (0 = framerate)
+    0  // minimum_fps_target (0 = adaptive: min(framerate, 60) during 500ms active grace, then framerate / 2)
   };
 
   /**

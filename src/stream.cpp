@@ -29,6 +29,10 @@
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#ifdef __APPLE__
+  #include "platform/macos/engine_telemetry.h"
+  #include "platform/macos/power_activity.h"
+#endif
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -499,6 +503,9 @@ namespace stream {
     udp::socket audio_sock {io_context};  ///< UDP socket bound for audio packet transmission.
 
     control_server_t control_server;  ///< ENet server for GameStream control packets.
+#ifdef __APPLE__
+    std::unique_ptr<platf::macos::scoped_power_activity_t> power_activity;  ///< Active-stream NSActivityLatencyCritical guard.
+#endif
   };
 
   /**
@@ -1807,27 +1814,64 @@ namespace stream {
       }
 
       try {
-        // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
-        size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
+        const auto pacer_start = std::chrono::steady_clock::now();
+        const int effective_fps = std::max(session->config.monitor.framerate, 1);
+        const std::chrono::nanoseconds frame_interval_ns {1'000'000'000LL / effective_fps};
+        const std::uint64_t safe_blocksize = std::max<std::uint64_t>(static_cast<std::uint64_t>(blocksize), 1ULL);
 
-        // Send less than 64K in a single batch.
-        // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
-        // appear in "Other I/O" and begin waiting for interrupts.
-        // This gives inconsistent performance so we'd rather avoid it.
-        size_t send_batch_size = 64 * 1024 / blocksize;
-        // Also don't exceed 64 packets, which can happen when Moonlight requests
-        // unusually small packet size.
-        // Generic Segmentation Offload on Linux can't do more than 64.
-        send_batch_size = std::min<size_t>(64, send_batch_size);
+#ifdef __APPLE__
+        // Scale pacing rate proportionally to negotiated bitrate + FEC overhead so macOS Wi-Fi
+        // TX rings are not flooded by 800 Mbps Ethernet bursts, while bounding total frame send
+        // span to <= 0.75 * frame_interval so large IDR frames never spill into the next frame.
+        const std::uint64_t video_bps = static_cast<std::uint64_t>(std::max(session->config.monitor.bitrate, 1000)) * 1000ULL;
+        const std::uint64_t total_bps = video_bps + (video_bps * static_cast<std::uint64_t>(fecPercentage)) / 100ULL;
+        const std::uint64_t approx_frame_bytes =
+          static_cast<std::uint64_t>(payload.size()) +
+          (static_cast<std::uint64_t>(payload.size()) * static_cast<std::uint64_t>(fecPercentage)) / 100ULL +
+          safe_blocksize;
+        const std::uint64_t max_span_ns = std::max<std::uint64_t>(
+          1'000'000ULL,
+          static_cast<std::uint64_t>((frame_interval_ns.count() * 3LL) / 4LL)
+        );
+        const std::uint64_t min_span_bps = static_cast<std::uint64_t>(
+          (static_cast<unsigned __int128>(approx_frame_bytes) * 8ULL * 1'000'000'000ULL) / max_span_ns
+        );
+        const std::uint64_t pacing_bps = std::clamp<std::uint64_t>(
+          std::max(total_bps * 2ULL, min_span_bps),
+          60'000'000ULL,
+          800'000'000ULL
+        );
+
+        // Micro-bursts on macOS: <= 16 KB and <= 12 packets per burst to avoid ENOBUFS spikes.
+        size_t send_batch_size = std::min<size_t>(12, (16 * 1024) / safe_blocksize);
+        send_batch_size = std::max<size_t>(1, send_batch_size);
+#else
+        constexpr std::uint64_t pacing_bps = 800'000'000ULL;
+        size_t send_batch_size = (64 * 1024) / safe_blocksize;
+        send_batch_size = std::clamp<size_t>(send_batch_size, 1, 64);
+#endif
+
+        // 64-bit absolute-deadline packet spacing (zero integer packets-per-ms truncation/div0).
+        const std::uint64_t ns_per_packet = std::max<std::uint64_t>(
+          1ULL,
+          (safe_blocksize * 8ULL * 1'000'000'000ULL) / pacing_bps
+        );
+
+        // Per-frame ENOBUFS backoff budget <= 0.5 * frame_interval (consumes only actual ENOBUFS
+        // backoff time, never healthy pacing sleep, so large normal IDRs are never false-dropped).
+        std::chrono::nanoseconds frame_enobufs_budget = frame_interval_ns / 2;
 
         // Don't ignore the last ratecontrol group of the previous frame
-        auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
+        auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, pacer_start);
 
-        size_t ratecontrol_frame_packets_sent = 0;
-        size_t ratecontrol_group_packets_sent = 0;
+        std::uint64_t ratecontrol_frame_packets_sent = 0;
+        bool frame_budget_exhausted = false;
 
         auto blockIndex = 0;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
+          if (frame_budget_exhausted) {
+            return;
+          }
           auto payload_packets = (current_payload.size() + (blocksize - 1)) / blocksize;
 
           for (int x = 0; x < payload_packets; ++x) {
@@ -1866,6 +1910,7 @@ namespace stream {
             peer_address,
             session->video.peer.port(),
             session->localAddress,
+            &frame_enobufs_budget,
           };
 
           size_t next_shard_to_send = 0;
@@ -1918,20 +1963,12 @@ namespace stream {
             }
 
             if (x - next_shard_to_send + 1 >= send_batch_size || x + 1 == shards.size()) {
-              // Do pacing within the frame.
-              // Also trigger pacing before the first send_batch() of the frame
-              // to account for the last send_batch() of the previous frame.
-              if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms || ratecontrol_frame_packets_sent == 0) {
-                auto due = ratecontrol_frame_start +
-                           std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                             ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
-
-                auto now = std::chrono::steady_clock::now();
-                if (now < due) {
-                  timer->sleep_for(due - now);
-                }
-
-                ratecontrol_group_packets_sent = 0;
+              // Absolute-deadline pacing per burst using 64-bit nanosecond spacing.
+              const auto due = ratecontrol_frame_start +
+                               std::chrono::nanoseconds {static_cast<std::int64_t>(ratecontrol_frame_packets_sent * ns_per_packet)};
+              const auto now = std::chrono::steady_clock::now();
+              if (now < due) {
+                timer->sleep_for(due - now);
               }
 
               size_t current_batch_size = x - next_shard_to_send + 1;
@@ -1939,6 +1976,9 @@ namespace stream {
               batch_info.block_count = current_batch_size;
 
               frame_send_batch_latency_logger.first_point_now();
+#ifdef __APPLE__
+              const auto enobufs_drops_before = platf::macos_telemetry::enobufs_drop_count.load(std::memory_order_relaxed);
+#endif
               // Use a batched send if it's supported on this platform
               if (!platf::send_batch(batch_info)) {
                 // Batched send is not available, so send each packet individually
@@ -1953,6 +1993,7 @@ namespace stream {
                     peer_address,
                     session->video.peer.port(),
                     session->localAddress,
+                    &frame_enobufs_budget,
                   };
 
                   platf::send(send_info);
@@ -1960,16 +2001,26 @@ namespace stream {
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
 
-              ratecontrol_group_packets_sent += current_batch_size;
               ratecontrol_frame_packets_sent += current_batch_size;
               next_shard_to_send = x + 1;
+
+#ifdef __APPLE__
+              const auto enobufs_drops_after = platf::macos_telemetry::enobufs_drop_count.load(std::memory_order_relaxed);
+              if (enobufs_drops_after > enobufs_drops_before && frame_enobufs_budget <= std::chrono::nanoseconds::zero()) {
+                if (x + 1 < shards.size()) {
+                  const auto skipped = static_cast<std::uint64_t>(shards.size() - next_shard_to_send);
+                  platf::macos_telemetry::record_enobufs_drop(skipped);
+                }
+                frame_budget_exhausted = true;
+                break;
+              }
+#endif
             }
           }
 
           // remember this in case the next frame comes immediately
           ratecontrol_next_frame_start = ratecontrol_frame_start +
-                                         std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                                           ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+                                         std::chrono::nanoseconds {static_cast<std::int64_t>(ratecontrol_frame_packets_sent * ns_per_packet)};
 
           frame_network_latency_logger.second_point_now_and_log();
 
@@ -1982,6 +2033,16 @@ namespace stream {
           ++blockIndex;
           lowseq += shards.size();
         });
+
+#ifdef __APPLE__
+        const auto pacer_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - pacer_start
+        )
+                                        .count();
+        if (pacer_elapsed_us > 0) {
+          platf::macos_telemetry::record_pacer_duration_us(static_cast<std::uint64_t>(pacer_elapsed_us));
+        }
+#endif
 
         session->video.lowseq = lowseq;
       } catch (const std::exception &e) {
@@ -2164,6 +2225,13 @@ namespace stream {
 
     ctx.message_queue_queue = std::make_shared<message_queue_queue_t::element_type>(30);
 
+#ifdef __APPLE__
+    platf::macos_telemetry::reset_stream_metrics();
+    ctx.power_activity = std::make_unique<platf::macos::scoped_power_activity_t>(
+      "LinkPulse active remote streaming session"
+    );
+#endif
+
     ctx.video_thread = std::jthread {videoBroadcastThread, std::ref(ctx.video_sock)};
     ctx.audio_thread = std::jthread {audioBroadcastThread, std::ref(ctx.audio_sock)};
     ctx.control_thread = std::jthread {controlBroadcastThread, &ctx.control_server};
@@ -2206,6 +2274,11 @@ namespace stream {
     BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
     ctx.control_thread.join();
     BOOST_LOG(debug) << "All broadcasting threads ended"sv;
+
+#ifdef __APPLE__
+    ctx.power_activity.reset();
+    platf::macos_telemetry::reset_stream_metrics();
+#endif
 
     broadcast_shutdown_event->reset();
   }

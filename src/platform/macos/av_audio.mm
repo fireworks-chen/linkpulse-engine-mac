@@ -151,9 +151,15 @@ namespace platf {
             produceOrCountDrop(avAudio, procData->conversionBuffer, actualOutputBytes);
             didWriteData = true;
           } else {
-            // Fallback: write original data
-            produceOrCountDrop(avAudio, inputBuffer.mData, inputBuffer.mDataByteSize);
-            didWriteData = true;
+            // Never push unconverted raw PCM (mismatched sample rate/channels corrupts Opus);
+            // leave didWriteData=false so the pre-allocated silence fallback keeps pacing intact.
+            static std::atomic<uint64_t> converterErrorCount {0};
+            const uint64_t count = converterErrorCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count == 1 || (count % 200) == 0) {
+              BOOST_LOG(warning) << "AudioConverterFillComplexBuffer failed (" << ca::Status(converterStatus)
+                                 << ", outFrames=" << outputFrameCount << ", count=" << count
+                                 << "); substituting silence"sv;
+            }
           }
         } else {
           // No conversion needed - direct passthrough
@@ -229,7 +235,10 @@ namespace platf {
   }
 
   // 5. Initialize buffer and signal
-  [self initializeAudioBuffer:channels];
+  if (![self initializeAudioBuffer:channels]) {
+    [self cleanupSystemTapContext:tapDescription];
+    return -1;
+  }
 
   // 6. Create and start IOProc
   OSStatus ioProcStatus = [self createAndStartAggregateDeviceIOProc:tapDescription];
@@ -334,7 +343,7 @@ namespace platf {
 // MARK: - Buffer Management Methods
 // Shared buffer management methods used by both audio capture paths
 
-- (void)initializeAudioBuffer:(UInt8)channels {
+- (BOOL)initializeAudioBuffer:(UInt8)channels {
   using namespace std::literals;
   BOOST_LOG(debug) << "Initializing audio buffer for "sv << (int) channels << " channels"sv;
 
@@ -346,15 +355,25 @@ namespace platf {
   __atomic_store_n(&self->droppedBytes, 0, __ATOMIC_RELAXED);
 
   // Initialize the circular buffer with proper size for the channel count
-  TPCircularBufferInit(&self->audioSampleBuffer, ringBufferSize);
+  if (!TPCircularBufferInit(&self->audioSampleBuffer, ringBufferSize)) {
+    BOOST_LOG(error) << "TPCircularBufferInit failed for size: "sv << ringBufferSize << " bytes"sv;
+    return NO;
+  }
 
   // Initialize real-time safe semaphore for synchronization (cleanup any existing one first)
   if (self->audioSemaphore) {
     dispatch_release(self->audioSemaphore);
+    self->audioSemaphore = NULL;
   }
   self->audioSemaphore = dispatch_semaphore_create(0);
+  if (!self->audioSemaphore) {
+    TPCircularBufferCleanup(&self->audioSampleBuffer);
+    BOOST_LOG(error) << "dispatch_semaphore_create failed while initializing audio buffer"sv;
+    return NO;
+  }
 
   BOOST_LOG(debug) << "Audio buffer initialized successfully with size: "sv << ringBufferSize << " bytes"sv;
+  return YES;
 }
 
 - (uint64_t)takeDroppedBytes {
@@ -694,6 +713,7 @@ namespace platf {
   if (status != kAudioHardwareNoError) {
     BOOST_LOG(error) << "AudioDeviceStart failed: " << ca::Status(status);
     AudioDeviceDestroyIOProcID(self->aggregateDeviceID, self->ioProcID);
+    self->ioProcID = NULL;
     return status;
   }
 

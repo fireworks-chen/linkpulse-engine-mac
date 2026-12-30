@@ -842,3 +842,50 @@ TEST(EncodeDeadlineTest, AdvanceFrameDeadlineSkipsMissedPeriodsWithoutBurst) {
   EXPECT_GT(next, now);
   EXPECT_LE(next, now + interval);
 }
+
+TEST(AdaptiveFramePacingTest, ActiveGraceHoldsFullRateAndRelaxesToIdleWithoutDuplicateRefresh) {
+  using namespace std::chrono_literals;
+  video::adaptive_frame_pacing_t pacing {0.0, 60, 500ms};
+  const auto t0 = std::chrono::steady_clock::time_point {1000ms};
+
+  // Before any captured frame, pacing starts at idle floor (30 fps = ~33.33ms).
+  EXPECT_GE(pacing.current_interval(t0), 33ms);
+  EXPECT_LE(pacing.current_interval(t0), 34ms);
+
+  // New captured frame enters active grace window (~16.67ms).
+  auto deadline = pacing.on_frame_encoded(t0, t0, true, false);
+  EXPECT_EQ(deadline, t0 + pacing.active_interval);
+  EXPECT_GE(pacing.active_interval, 16ms);
+  EXPECT_LE(pacing.active_interval, 17ms);
+
+  // Duplicate frames inside the 500ms grace keep active_interval but NEVER refresh last_captured_at.
+  const auto t_mid = t0 + 250ms;
+  EXPECT_EQ(pacing.current_interval(t_mid), pacing.active_interval);
+  (void) pacing.on_frame_encoded(t_mid, t_mid, false, false);
+  ASSERT_TRUE(pacing.last_captured_at.has_value());
+  EXPECT_EQ(*pacing.last_captured_at, t0);
+
+  // Once 500ms have elapsed since the last real capture, pacing relaxes to idle (30 fps).
+  const auto t_idle = t0 + 500ms;
+  EXPECT_EQ(pacing.current_interval(t_idle), pacing.idle_interval);
+  const auto idle_deadline = pacing.on_frame_encoded(t_idle, t_idle, false, false);
+  EXPECT_EQ(idle_deadline, t_idle + pacing.idle_interval);
+
+  // Next real capture switches immediately back to active interval.
+  const auto t_resume = t0 + 900ms;
+  const auto active_deadline = pacing.on_frame_encoded(idle_deadline, t_resume, true, false);
+  EXPECT_EQ(active_deadline, t_resume + pacing.active_interval);
+  EXPECT_EQ(pacing.current_interval(t_resume + 100ms), pacing.active_interval);
+}
+
+TEST(AdaptiveFramePacingTest, ExplicitMinimumFpsTargetOverridesAdaptiveGrace) {
+  using namespace std::chrono_literals;
+  video::adaptive_frame_pacing_t pacing {20.0, 60, 500ms};
+  const auto t0 = std::chrono::steady_clock::time_point {1000ms};
+
+  EXPECT_TRUE(pacing.explicit_override);
+  EXPECT_EQ(pacing.active_interval, 50ms);
+  EXPECT_EQ(pacing.idle_interval, 50ms);
+  (void) pacing.on_frame_encoded(t0, t0, true, false);
+  EXPECT_EQ(pacing.current_interval(t0 + 10ms), 50ms);
+}

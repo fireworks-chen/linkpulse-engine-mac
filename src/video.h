@@ -287,6 +287,57 @@ namespace video {
   );
 
   /**
+   * @brief In-loop adaptive duplicate-frame pacer for `encode_run()`.
+   *
+   * When `configured_min_fps > 0`, always paces at that explicit floor.
+   * When `configured_min_fps == 0`, holds duplicate cadence at `min(stream_fps, 60)` for an
+   * active grace window (`500 ms`) after the last newly captured frame so micro-pauses during
+   * interactive motion never drop into half-rate judder, then relaxes to `stream_fps / 2.0`
+   * during true static idle. Duplicate frames never refresh the active grace window.
+   */
+  struct adaptive_frame_pacing_t {
+    static constexpr std::chrono::milliseconds default_active_grace {500};
+
+    bool explicit_override {false};  ///< True when `configured_min_fps > 0`.
+    std::chrono::steady_clock::duration active_interval {1};  ///< Active-grace duplicate interval.
+    std::chrono::steady_clock::duration idle_interval {1};  ///< Static-idle duplicate interval.
+    std::chrono::steady_clock::duration active_grace {default_active_grace};  ///< Grace window after last real capture.
+    std::optional<std::chrono::steady_clock::time_point> last_captured_at;  ///< Timestamp of the most recent newly captured frame.
+
+    adaptive_frame_pacing_t(
+      double configured_min_fps,
+      int stream_fps,
+      std::chrono::steady_clock::duration grace = default_active_grace
+    );
+
+    /**
+     * @brief Return the effective duplicate-frame interval at `now`.
+     *
+     * @param now Current steady_clock timestamp.
+     * @return Active interval if within `active_grace` of `last_captured_at`, else idle interval.
+     */
+    [[nodiscard]] std::chrono::steady_clock::duration current_interval(std::chrono::steady_clock::time_point now) const;
+
+    /**
+     * @brief Update pacing state after one encode iteration and compute the next absolute deadline.
+     *
+     * Only `captured_new_frame == true` refreshes `last_captured_at`; encoder duplicates do not.
+     *
+     * @param current_deadline Deadline used for the wait that just finished.
+     * @param now Current steady_clock timestamp.
+     * @param captured_new_frame Whether a newly captured frame arrived this iteration.
+     * @param requested_idr_frame Whether an explicit IDR frame was forced this iteration.
+     * @return Next absolute deadline on `std::chrono::steady_clock`.
+     */
+    std::chrono::steady_clock::time_point on_frame_encoded(
+      std::chrono::steady_clock::time_point current_deadline,
+      std::chrono::steady_clock::time_point now,
+      bool captured_new_frame,
+      bool requested_idr_frame
+    );
+  };
+
+  /**
    * @brief Pixel formats supported by one encoder backend.
    */
   struct encoder_platform_formats_t {
@@ -584,6 +635,11 @@ namespace video {
      * @param last_frame Last frame.
      */
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+
+    /**
+     * @brief Synchronously quiesce output callbacks before detached async teardown begins.
+     */
+    virtual void prepare_for_async_teardown() {}
   };
 
   // encoders

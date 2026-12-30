@@ -26,9 +26,7 @@
 // local includes
 #include "src/logging.h"
 #include "src/platform/macos/av_img_t.h"
-#ifdef LINKPULSE_MAC_FPS_TELEMETRY
-  #include "src/platform/macos/engine_telemetry.h"
-#endif
+#include "src/platform/macos/engine_telemetry.h"
 #include "src/platform/macos/vt_encoder.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -501,6 +499,8 @@ namespace {
 
       set_property(kVTCompressionPropertyKey_RealTime, config::video.vt.vt_realtime ? kCFBooleanTrue : kCFBooleanFalse, "RealTime"sv);
       set_property(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering"sv);
+      // Best-effort low-latency hint on Apple Silicon; ignored gracefully if rejected by a codec/OS.
+      set_property(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue, "PrioritizeEncodingSpeedOverQuality"sv);
       if (codec == kCMVideoCodecType_H264) {
         if (low_latency) {
           // Low-latency H.264 sessions mark pictures as long-term references by default; some
@@ -592,7 +592,7 @@ namespace {
       }
 
       auto retained = std::make_shared<retained_frame_t>(retained_frame_t {std::move(sample_buffer), std::move(pixel_buffer), std::move(converted_pixel_buffer)});
-      const auto *frame = tracker->add({frame_index, force_idr, std::move(sink), std::move(retained)}, 1s);
+      const auto *frame = tracker->add({frame_index, force_idr, std::move(sink), std::move(retained), std::chrono::steady_clock::now()}, 1s);
       if (!frame) {
         return false;
       }
@@ -613,12 +613,22 @@ namespace {
       if (encode_status != noErr) {
         BOOST_LOG(error) << "VTCompressionSessionEncodeFrame failed: "sv << encode_status;
       } else if (info_flags & kVTEncodeInfo_FrameDropped) {
+        platf::macos_telemetry::record_vt_drop();
 #ifdef LINKPULSE_MAC_FPS_TELEMETRY
         platf::macos_telemetry::fps::record_vt_submit_drop();
 #endif
         BOOST_LOG(error) << "VideoToolbox dropped a frame during submission"sv;
       }
       return tracker->submitted(frame, encode_status == noErr && !(info_flags & kVTEncodeInfo_FrameDropped), 1s);
+    }
+
+    /**
+     * @brief Synchronously suppress further output sink invocations prior to async teardown.
+     */
+    void discard_outputs() {
+      if (tracker) {
+        tracker->discard();
+      }
     }
 
   private:
@@ -647,6 +657,7 @@ namespace {
       if ((flags & kVTEncodeInfo_FrameDropped) || !sample_buffer) {
         // A dropped frame would leave a gap in the frame index sequence, which the
         // client treats as fatal, so the session is torn down and recreated instead.
+        platf::macos_telemetry::record_vt_drop();
 #ifdef LINKPULSE_MAC_FPS_TELEMETRY
         platf::macos_telemetry::fps::record_vt_callback_drop();
 #endif
@@ -828,6 +839,8 @@ namespace {
       clear_retained_frames();
       pixel_converter.reset();
       target_colorspace = colorspace;
+      session_width = client_config.width;
+      session_height = client_config.height;
       resolution_fn(client_config.width, client_config.height);
 
       session = std::make_unique<vt_compression_session_t>();
@@ -846,15 +859,21 @@ namespace {
       }
 
       CVPixelBufferRef src = av_img->pixel_buffer->buf;
+      const int src_width = static_cast<int>(CVPixelBufferGetWidth(src));
+      const int src_height = static_cast<int>(CVPixelBufferGetHeight(src));
+      const int dst_width = session_width > 0 ? session_width : src_width;
+      const int dst_height = session_height > 0 ? session_height : src_height;
+      const bool size_mismatch = (dst_width != src_width) || (dst_height != src_height);
       const bool format_mismatch = target_pixel_format != 0 && CVPixelBufferGetPixelFormatType(src) != target_pixel_format;
       const bool hdr_to_sdr_mismatch = !video::colorspace_is_hdr(target_colorspace) && is_hdr_pixel_buffer(src);
 
-      if (format_mismatch || hdr_to_sdr_mismatch) {
+      if (size_mismatch || format_mismatch || hdr_to_sdr_mismatch) {
+        const OSType convert_format = target_pixel_format != 0 ? target_pixel_format : CVPixelBufferGetPixelFormatType(src);
         CVPixelBufferRef converted = pixel_converter.convert(
           src,
-          static_cast<int>(CVPixelBufferGetWidth(src)),
-          static_cast<int>(CVPixelBufferGetHeight(src)),
-          target_pixel_format,
+          dst_width,
+          dst_height,
+          convert_format,
           target_colorspace
         );
         if (!converted) {
@@ -883,6 +902,12 @@ namespace {
       return session->encode(sample_buffer, pixel_buffer, converted_pixel_buffer, frame_index, force_idr, std::move(sink));
     }
 
+    void discard_pending_outputs() override {
+      if (session) {
+        session->discard_outputs();
+      }
+    }
+
   private:
     /**
      * @brief Release the current reference to any converted pixel buffer.
@@ -905,6 +930,8 @@ namespace {
 
     platf::vt::resolution_fn_t resolution_fn;
     OSType target_pixel_format = 0;
+    int session_width = 0;
+    int session_height = 0;
     video::sunshine_colorspace_t target_colorspace {};
     vt_pixel_converter_t pixel_converter;
     cv_pixel_buffer_ptr converted_pixel_buffer;
@@ -972,6 +999,9 @@ namespace platf::vt {
       BOOST_LOG(error) << "VideoToolbox sample buffer has no data buffer"sv;
       return false;
     }
+
+    // Pre-reserve Annex-B output capacity to avoid repeated reallocations/copies on the VT callback thread.
+    out.reserve(start_size + CMBlockBufferGetDataLength(block) + (idr ? 256u : 64u));
 
     char *data = nullptr;
     size_t contiguous_length = 0;
@@ -1177,41 +1207,68 @@ namespace platf::vt {
   }
 
   void frame_tracker_t::complete(const void *source_frame_refcon, const read_output_fn_t &read_output) {
-    std::lock_guard lg {mutex};
-    bool was_oldest;
-    auto frame = take(source_frame_refcon, was_oldest);
-    cv.notify_all();
-    if (!frame || failed || discarding) {
-      // Dropped at teardown, or after an earlier failure: a later frame would leave a gap the
-      // client could not recover from without the IDR frame a replacement session starts with.
-      return;
+    // Lock hierarchy is strictly `sink_mutex` -> `mutex`. Holding `sink_mutex` serializes
+    // callback delivery and synchronous teardown discard while keeping `mutex` free during
+    // `append_annexb` and `frame->sink` so the encoder thread's `add()`/`submitted()` are not stalled.
+    std::lock_guard sink_lg {sink_mutex};
+    std::unique_ptr<pending_frame_t> frame;
+    {
+      std::lock_guard lg {mutex};
+      bool was_oldest = false;
+      frame = take(source_frame_refcon, was_oldest);
+      cv.notify_all();
+      if (!frame || failed || discarding) {
+        // Dropped at teardown, or after an earlier failure: a later frame would leave a gap the
+        // client could not recover from without the IDR frame a replacement session starts with.
+        return;
+      }
+      if (!was_oldest) {
+        // An earlier frame is still pending and may yet fail, so this one can't be sent ahead of it.
+        BOOST_LOG(error) << "VideoToolbox returned frame "sv << frame->frame_index << " ahead of frame "sv << pending.front()->frame_index;
+        failed = true;
+        cv.notify_all();
+        return;
+      }
     }
-    if (!was_oldest) {
-      // An earlier frame is still pending and may yet fail, so this one can't be sent ahead of it.
-      BOOST_LOG(error) << "VideoToolbox returned frame "sv << frame->frame_index << " ahead of frame "sv << pending.front()->frame_index;
-      failed = true;
-      return;
+
+    if (frame->submitted_at != std::chrono::steady_clock::time_point {}) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now > frame->submitted_at) {
+        const auto encode_us = std::chrono::duration_cast<std::chrono::microseconds>(now - frame->submitted_at).count();
+        platf::macos_telemetry::record_encode_duration_us(static_cast<std::uint64_t>(encode_us));
+      }
     }
 
     auto output = read_output();
     if (!output) {
+      std::lock_guard lg {mutex};
       failed = true;
+      cv.notify_all();
       return;
     }
     if (frame->force_idr && !output->idr) {
       BOOST_LOG(error) << "VideoToolbox did not honor the IDR request"sv;
     }
-    if (output->idr) {
-      need_idr = false;
-    }
-    if (output->request_idr) {
-      need_idr = true;
-    }
-    delivered_any = true;
+
     frame->sink(vt_encoded_frame {std::move(output->data), frame->frame_index, output->idr});
+
+    {
+      std::lock_guard lg {mutex};
+      if (output->idr) {
+        need_idr = false;
+      }
+      if (output->request_idr) {
+        need_idr = true;
+      }
+      delivered_any = true;
+      cv.notify_all();
+    }
   }
 
   void frame_tracker_t::discard() {
+    // Acquiring `sink_mutex` guarantees any in-flight `frame->sink()` callback has finished
+    // before `discard()` returns, making subsequent async VT session teardown safe.
+    std::lock_guard sink_lg {sink_mutex};
     std::lock_guard lg {mutex};
     discarding = true;
     cv.notify_all();

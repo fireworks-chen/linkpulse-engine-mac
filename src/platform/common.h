@@ -770,6 +770,11 @@ namespace platf {
      * @return False when this or an earlier frame failed to encode.
      */
     virtual bool encode_frame(uint64_t frame_index, bool force_idr, vt_frame_sink_t sink) = 0;
+
+    /**
+     * @brief Synchronously suppress any further frame-sink callbacks before async session teardown.
+     */
+    virtual void discard_pending_outputs() {}
   };
 
   /**
@@ -828,6 +833,19 @@ namespace platf {
      * @return Allocated img object, or null when unavailable.
      */
     virtual std::shared_ptr<img_t> alloc_img() = 0;
+
+    /**
+     * @brief Report whether captured images wrap OS-owned transient surfaces rather than reusable pool buffers.
+     *
+     * Backends returning `true` (e.g. macOS ScreenCaptureKit) bypass the 12-slot `imgs` recycling pool in
+     * `captureThread` so idle frames immediately release their retained `CMSampleBufferRef` / `IOSurface`
+     * instead of pinning surfaces for 3 seconds and starving WindowServer's `queueDepth` budget.
+     *
+     * @return `true` when each delivered frame should use a fresh ephemeral `img_t` without idle pooling.
+     */
+    [[nodiscard]] virtual bool uses_ephemeral_images() const {
+      return false;
+    }
 
     /**
      * @brief Populate a fallback image when real capture data is unavailable.
@@ -1201,6 +1219,10 @@ namespace platf {
     uint16_t target_port;  ///< Destination UDP port for outgoing packets.
     boost::asio::ip::address &source_address;  ///< Local source IP address for outgoing packets.
 
+    // Optional per-frame ENOBUFS backoff budget pointer (accumulates only ENOBUFS backoff time,
+    // never normal pacing delay; nullptr = platform default short one-shot budget).
+    std::chrono::nanoseconds *enobufs_budget_remaining {nullptr};  ///< Remaining ENOBUFS backoff budget for this frame.
+
     /**
      * @brief Locate a payload region without changing the batch descriptor or its buffers.
      * @param offset The offset in the total payload data (bytes).
@@ -1242,6 +1264,10 @@ namespace platf {
     boost::asio::ip::address &target_address;  ///< Destination IP address for outgoing packets.
     uint16_t target_port;  ///< Destination UDP port for outgoing packets.
     boost::asio::ip::address &source_address;  ///< Local source IP address for outgoing packets.
+
+    // Optional per-frame ENOBUFS backoff budget pointer (accumulates only ENOBUFS backoff time,
+    // never normal pacing delay; nullptr = platform default short one-shot budget).
+    std::chrono::nanoseconds *enobufs_budget_remaining {nullptr};  ///< Remaining ENOBUFS backoff budget for this frame.
   };
 
   /**

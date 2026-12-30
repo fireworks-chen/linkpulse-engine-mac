@@ -298,24 +298,53 @@ namespace platf {
   }  // namespace
 
   /**
+   * @brief Ref-counted Objective-C owner for `SCCapture` and its `capture_started` barrier.
+   *
+   * Shared via `std::weak_ptr` into VideoToolbox callbacks so display teardown (including
+   * `ASYNC_TEARDOWN`) can never leave a dangling raw `SCCapture *` pointer.
+   */
+  struct sc_capture_handle_t {
+    SCCapture *capture {};  ///< Retained ScreenCaptureKit capture controller.
+    std::atomic<bool> capture_started {false};  ///< Set once shared capture begins.
+
+    explicit sc_capture_handle_t(SCCapture *cap):
+        capture(cap ? [cap retain] : nil) {
+    }
+
+    ~sc_capture_handle_t() {
+      if (capture) {
+        [capture stopCapture];
+        [capture release];
+        capture = nil;
+      }
+    }
+
+    sc_capture_handle_t(const sc_capture_handle_t &) = delete;
+    sc_capture_handle_t &operator=(const sc_capture_handle_t &) = delete;
+  };
+
+  /**
    * @brief ScreenCaptureKit-based macOS display capture source (Apple Silicon / macOS 15+ only).
    */
   struct sc_display_t: public display_t {
-    SCCapture *sc_capture {};  ///< ScreenCaptureKit capture controller.
+    std::shared_ptr<sc_capture_handle_t> capture_handle;  ///< Owned ScreenCaptureKit capture handle.
     CGDirectDisplayID display_id {};  ///< Display ID.
     std::optional<SS_HDR_METADATA> hdr_metadata;  ///< Snapshotted HDR metadata when initialized in HDR mode.
     bool watch_hdr_changes {false};  ///< Whether runtime HDR toggles should trigger display reinitialization.
-    std::shared_ptr<std::atomic<bool>> capture_started {std::make_shared<std::atomic<bool>>(false)};  ///< Set once shared capture begins.
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;  ///< Display power guard.
 
-    ~sc_display_t() override {
-      [sc_capture stopCapture];
-      [sc_capture release];
+    ~sc_display_t() override = default;
+
+    [[nodiscard]] bool uses_ephemeral_images() const override {
+      return true;
     }
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, const std::atomic<bool> *cursor) override {
-      capture_started->store(true, std::memory_order_release);
-      sc_frame_source_t source {sc_capture, display_id, is_hdr(), watch_hdr_changes};
+      if (!capture_handle || !capture_handle->capture) {
+        return capture_e::capture_error;
+      }
+      capture_handle->capture_started.store(true, std::memory_order_release);
+      sc_frame_source_t source {capture_handle->capture, display_id, is_hdr(), watch_hdr_changes};
       auto &policy = sckit::backend_policy();
 
       const auto status = sckit::run_capture_loop(source, policy, push_captured_image_cb, pull_free_image_cb, process_frame, SCKIT_FRAME_POLL_INTERVAL, *cursor);
@@ -342,24 +371,25 @@ namespace platf {
     }
 
     std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
-      auto *capture = sc_capture;
       const bool hdr_capture = is_hdr();
-      std::weak_ptr<std::atomic<bool>> started_wp = capture_started;
+      std::weak_ptr<sc_capture_handle_t> handle_wp = capture_handle;
       return vt::make_encode_device(
         pix_fmt,
-        [capture, started_wp](int width, int height) {
-          if (const auto started = started_wp.lock(); !started || !started->load(std::memory_order_acquire)) {
-            [capture setFrameWidth:width frameHeight:height];
+        [handle_wp](int width, int height) {
+          if (const auto handle = handle_wp.lock();
+              handle && handle->capture && !handle->capture_started.load(std::memory_order_acquire)) {
+            [handle->capture setFrameWidth:width frameHeight:height];
           }
         },
-        [capture, hdr_capture, started_wp](int pixel_format) {
-          if (const auto started = started_wp.lock(); started && started->load(std::memory_order_acquire)) {
+        [hdr_capture, handle_wp](int pixel_format) {
+          const auto handle = handle_wp.lock();
+          if (!handle || !handle->capture || handle->capture_started.load(std::memory_order_acquire)) {
             return;
           }
           if (hdr_capture && pixel_format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
             return;
           }
-          capture.pixelFormat = pixel_format;
+          handle->capture.pixelFormat = pixel_format;
         }
       );
     }
@@ -378,12 +408,13 @@ namespace platf {
     }
 
     int dummy_img(img_t *img) override {
-      if (!platf::is_screen_capture_allowed()) {
+      if (!platf::is_screen_capture_allowed() || !capture_handle || !capture_handle->capture) {
         return 1;
       }
 
       // ScreenCaptureKit only delivers frames on screen updates, so synthesize a blank frame
       // instead of waiting for one.
+      SCCapture *sc_capture = capture_handle->capture;
       return make_dummy_img(img, sc_capture.frameWidth, sc_capture.frameHeight, sc_capture.pixelFormat, "SCCapture"sv);
     }
   };
@@ -438,16 +469,20 @@ namespace platf {
     auto display = std::make_shared<sc_display_t>();
     display->display_id = display_id;
     display->display_power_guard = std::move(display_power_guard);
-    display->sc_capture = [[SCCapture alloc] initWithDisplay:display_id frameRate:config.framerate];
+    SCCapture *raw_capture = [[SCCapture alloc] initWithDisplay:display_id frameRate:config.framerate];
 
-    if (!display->sc_capture) {
+    if (!raw_capture) {
       macos_telemetry::set_video_state(macos_telemetry::video_state_e::error);
       BOOST_LOG(error) << "SCCapture setup failed."sv;
       return nullptr;
     }
 
-    display->width = display->sc_capture.frameWidth;
-    display->height = display->sc_capture.frameHeight;
+    display->capture_handle = std::make_shared<sc_capture_handle_t>(raw_capture);
+    [raw_capture release];
+    SCCapture *sc_capture = display->capture_handle->capture;
+
+    display->width = sc_capture.frameWidth;
+    display->height = sc_capture.frameHeight;
     display_helpers::init_display_geometry(*display, display_id);
 
     const bool hdr_fallback {sckit::backend_policy().take_hdr_capture_failure_for(hwdevice_type, config.dynamicRange)};
@@ -461,9 +496,9 @@ namespace platf {
     const bool hdr_active {want_hdr && display->is_hdr()};
     display->watch_hdr_changes = want_hdr && display_helpers::supports_hdr_capture();
     const auto pixel_format {videotoolbox_pixel_format(config, hdr_active)};
-    [display->sc_capture setFrameWidth:config.width frameHeight:config.height];
-    display->sc_capture.pixelFormat = pixel_format;
-    display->sc_capture.hdrEnabled = hdr_active ? YES : NO;
+    [sc_capture setFrameWidth:config.width frameHeight:config.height];
+    sc_capture.pixelFormat = pixel_format;
+    sc_capture.hdrEnabled = hdr_active ? YES : NO;
 
     return display;
   }

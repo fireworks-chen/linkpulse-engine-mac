@@ -2,6 +2,16 @@
 
 add_compile_definitions(SUNSHINE_PLATFORM="macos")
 
+execute_process(
+        COMMAND git -C "${CMAKE_SOURCE_DIR}" rev-parse --short HEAD
+        OUTPUT_VARIABLE LINKPULSE_ENGINE_GIT_REV
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+if(NOT LINKPULSE_ENGINE_GIT_REV)
+    set(LINKPULSE_ENGINE_GIT_REV "unknown")
+endif()
+add_compile_definitions(LINKPULSE_ENGINE_GIT_REV="${LINKPULSE_ENGINE_GIT_REV}")
+
 set(SUNSHINE_ASSETS_DIR "assets")
 set(SUNSHINE_ASSETS_DIR_DEF "assets")
 
@@ -36,6 +46,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/misc.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/parent_watchdog.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/parent_watchdog.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/power_activity.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/power_activity.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/publish.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/sc_capture.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/sc_capture.mm"

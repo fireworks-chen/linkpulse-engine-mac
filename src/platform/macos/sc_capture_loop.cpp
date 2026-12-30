@@ -90,9 +90,10 @@ namespace platf::sckit {
 
       if (!sample_buffer) {
         // No new frame within the poll interval: report a timeout like the other backends
-        // so the pipeline can repeat the previous frame.
-        std::shared_ptr<img_t> img_out;
-        if (!pull_free_image_cb(img_out) || !push_captured_image_cb(std::move(img_out), false)) {
+        // so the pipeline can check shutdown/display switches without touching or retaining
+        // an image slot (push_captured_image_cb ignores img when frame_captured == false).
+        std::shared_ptr<img_t> empty_img;
+        if (!push_captured_image_cb(std::move(empty_img), false)) {
           return capture_e::ok;
         }
         continue;

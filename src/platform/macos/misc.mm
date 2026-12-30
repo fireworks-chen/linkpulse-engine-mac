@@ -14,8 +14,13 @@
 
 // standard includes
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <future>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 
 // platform includes
 #include <AppKit/AppKit.h>
@@ -25,10 +30,13 @@
 #include <fcntl.h>
 #include <Foundation/Foundation.h>
 #include <ifaddrs.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
+#include <poll.h>
 #include <pwd.h>
 #include <sys/qos.h>
+#include <sys/socket.h>
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
@@ -41,6 +49,7 @@
 #include "src/entry_handler.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/engine_telemetry.h"
 
 using namespace std::literals;
 namespace fs = std::filesystem;
@@ -358,118 +367,262 @@ namespace platf {
     return saddr_v6;
   }
 
+  namespace {
+    /**
+     * @brief Sleep using `mach_wait_until` with overflow-safe 128-bit nanosecond conversion.
+     *
+     * Avoids userspace timer coalescing slack when combined with `NSActivityLatencyCritical`.
+     */
+    void mach_sleep_for(std::chrono::nanoseconds duration) noexcept {
+      if (duration.count() <= 0) {
+        return;
+      }
+      static const mach_timebase_info_data_t timebase = []() {
+        mach_timebase_info_data_t info {};
+        if (mach_timebase_info(&info) != KERN_SUCCESS || info.numer == 0 || info.denom == 0) {
+          info.numer = 1;
+          info.denom = 1;
+        }
+        return info;
+      }();
+
+      const auto ns = static_cast<std::uint64_t>(duration.count());
+      const auto ticks = static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(ns) * timebase.denom) / timebase.numer
+      );
+      const std::uint64_t now = mach_absolute_time();
+      const std::uint64_t deadline = (std::numeric_limits<std::uint64_t>::max() - now < ticks)
+                                       ? std::numeric_limits<std::uint64_t>::max()
+                                       : (now + ticks);
+      mach_wait_until(deadline);
+    }
+
+    struct prepared_udp_msg_t {
+      struct sockaddr_in taddr_v4 {};
+      struct sockaddr_in6 taddr_v6 {};
+      union {
+        char buf[std::max(CMSG_SPACE(sizeof(struct in_pktinfo)), CMSG_SPACE(sizeof(struct in6_pktinfo)))];
+        struct cmsghdr alignment;
+      } cmbuf {};
+      struct msghdr msg {};
+
+      void init(
+        const boost::asio::ip::address &target_address,
+        uint16_t target_port,
+        const boost::asio::ip::address &source_address
+      ) {
+        msg = {};
+        if (target_address.is_v6()) {
+          taddr_v6 = to_sockaddr(target_address.to_v6(), target_port);
+          msg.msg_name = reinterpret_cast<struct sockaddr *>(&taddr_v6);
+          msg.msg_namelen = sizeof(taddr_v6);
+        } else {
+          taddr_v4 = to_sockaddr(target_address.to_v4(), target_port);
+          msg.msg_name = reinterpret_cast<struct sockaddr *>(&taddr_v4);
+          msg.msg_namelen = sizeof(taddr_v4);
+        }
+
+        socklen_t cmbuflen = 0;
+        msg.msg_control = cmbuf.buf;
+        msg.msg_controllen = sizeof(cmbuf.buf);
+
+        auto pktinfo_cm = CMSG_FIRSTHDR(&msg);
+        if (source_address.is_v6()) {
+          struct in6_pktinfo pktInfo {};
+          struct sockaddr_in6 saddr_v6 = to_sockaddr(source_address.to_v6(), 0);
+          pktInfo.ipi6_addr = saddr_v6.sin6_addr;
+          pktInfo.ipi6_ifindex = 0;
+
+          cmbuflen += CMSG_SPACE(sizeof(pktInfo));
+          pktinfo_cm->cmsg_level = IPPROTO_IPV6;
+          pktinfo_cm->cmsg_type = IPV6_PKTINFO;
+          pktinfo_cm->cmsg_len = CMSG_LEN(sizeof(pktInfo));
+          memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
+        } else {
+          struct in_pktinfo pktInfo {};
+          struct sockaddr_in saddr_v4 = to_sockaddr(source_address.to_v4(), 0);
+          pktInfo.ipi_spec_dst = saddr_v4.sin_addr;
+          pktInfo.ipi_ifindex = 0;
+
+          cmbuflen += CMSG_SPACE(sizeof(pktInfo));
+          pktinfo_cm->cmsg_level = IPPROTO_IP;
+          pktinfo_cm->cmsg_type = IP_PKTINFO;
+          pktinfo_cm->cmsg_len = CMSG_LEN(sizeof(pktInfo));
+          memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
+        }
+
+        msg.msg_controllen = cmbuflen;
+      }
+    };
+
+    bool sendmsg_with_retry(
+      int sockfd,
+      struct msghdr &msg,
+      std::chrono::nanoseconds &enobufs_budget_remaining,
+      std::chrono::microseconds &backoff_us,
+      bool &enobufs_exhausted
+    ) {
+      constexpr int kPollTimeoutMs = 5;
+      constexpr int kMaxEagainPolls = 4;
+      int eagain_polls = 0;
+
+      while (true) {
+        const ssize_t bytes_sent = sendmsg(sockfd, &msg, 0);
+        if (bytes_sent >= 0) {
+          backoff_us = std::chrono::microseconds {200};
+          return true;
+        }
+
+        const int err = errno;
+        if (err == EINTR) {
+          continue;
+        }
+
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+          if (++eagain_polls > kMaxEagainPolls) {
+            BOOST_LOG(warning) << "sendmsg() EAGAIN poll budget exceeded"sv;
+            return false;
+          }
+          struct pollfd pfd {};
+          pfd.fd = sockfd;
+          pfd.events = POLLOUT;
+          const int pr = poll(&pfd, 1, kPollTimeoutMs);
+          if (pr == 1) {
+            continue;
+          }
+          if (pr < 0 && errno == EINTR) {
+            continue;
+          }
+          if (pr < 0) {
+            BOOST_LOG(warning) << "poll() failed: "sv << errno;
+          }
+          return false;
+        }
+
+        if (err == ENOBUFS) {
+          if (enobufs_budget_remaining <= std::chrono::nanoseconds::zero()) {
+            enobufs_exhausted = true;
+            return false;
+          }
+          const auto sleep_dur = std::min<std::chrono::nanoseconds>(backoff_us, enobufs_budget_remaining);
+          const auto before = std::chrono::steady_clock::now();
+          mach_sleep_for(sleep_dur);
+          const auto actual = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - before
+          );
+          const auto spent = std::max(sleep_dur, actual);
+          enobufs_budget_remaining = (spent >= enobufs_budget_remaining)
+                                       ? std::chrono::nanoseconds::zero()
+                                       : (enobufs_budget_remaining - spent);
+          backoff_us = std::min(backoff_us * 2, std::chrono::microseconds {1600});
+          continue;
+        }
+
+        BOOST_LOG(warning) << "sendmsg() failed: "sv << err;
+        return false;
+      }
+    }
+
+    struct qos_registry_t {
+      std::mutex mutex;
+      std::unordered_map<int, int> ref_counts;
+    };
+
+    qos_registry_t &qos_registry() {
+      static qos_registry_t registry;
+      return registry;
+    }
+  }  // namespace
+
   bool send_batch(const batched_send_info_t &send_info) {
-    // Fall back to unbatched send calls
-    return false;
+    if (send_info.block_count == 0) {
+      return true;
+    }
+
+    const int sockfd = static_cast<int>(send_info.native_socket);
+    prepared_udp_msg_t prepared;
+    prepared.init(send_info.target_address, send_info.target_port, send_info.source_address);
+
+    std::chrono::nanoseconds default_budget {std::chrono::milliseconds {4}};
+    auto &enobufs_budget = send_info.enobufs_budget_remaining ? *send_info.enobufs_budget_remaining : default_budget;
+    std::chrono::microseconds backoff_us {200};
+    bool enobufs_exhausted = false;
+
+    struct iovec iovs[2] = {};
+    for (size_t i = 0; i < send_info.block_count; ++i) {
+      const size_t block_idx = send_info.block_offset + i;
+      int iovlen = 0;
+      if (send_info.headers && send_info.header_size > 0) {
+        iovs[iovlen].iov_base = const_cast<char *>(send_info.headers + (block_idx * send_info.header_size));
+        iovs[iovlen].iov_len = send_info.header_size;
+        ++iovlen;
+      }
+
+      const auto payload_desc = send_info.buffer_for_payload_offset(
+        static_cast<ptrdiff_t>(block_idx * send_info.payload_size)
+      );
+      if (!payload_desc.buffer || payload_desc.size < send_info.payload_size) {
+        BOOST_LOG(warning) << "send_batch() encountered out-of-range payload offset"sv;
+        break;
+      }
+      iovs[iovlen].iov_base = const_cast<char *>(payload_desc.buffer);
+      iovs[iovlen].iov_len = send_info.payload_size;
+      ++iovlen;
+
+      prepared.msg.msg_iov = iovs;
+      prepared.msg.msg_iovlen = iovlen;
+
+      if (!sendmsg_with_retry(sockfd, prepared.msg, enobufs_budget, backoff_us, enobufs_exhausted)) {
+        if (enobufs_exhausted) {
+          const auto dropped = static_cast<std::uint64_t>(send_info.block_count - i);
+          macos_telemetry::record_enobufs_drop(dropped);
+          BOOST_LOG(warning) << "send_batch() ENOBUFS frame budget exhausted; dropped "sv << dropped << " shards"sv;
+          // Return true so videoBroadcastThread does not re-send the dropped batch via unbatched fallback.
+          return true;
+        }
+        // Stop remaining packets in this batch on fatal socket error without triggering double-send.
+        return true;
+      }
+    }
+
+    return true;
   }
 
   bool send(send_info_t &send_info) {
-    auto sockfd = (int) send_info.native_socket;
-    struct msghdr msg = {};
-
-    // Convert the target address into a sockaddr
-    struct sockaddr_in taddr_v4 = {};
-    struct sockaddr_in6 taddr_v6 = {};
-    if (send_info.target_address.is_v6()) {
-      taddr_v6 = to_sockaddr(send_info.target_address.to_v6(), send_info.target_port);
-
-      msg.msg_name = (struct sockaddr *) &taddr_v6;
-      msg.msg_namelen = sizeof(taddr_v6);
-    } else {
-      taddr_v4 = to_sockaddr(send_info.target_address.to_v4(), send_info.target_port);
-
-      msg.msg_name = (struct sockaddr *) &taddr_v4;
-      msg.msg_namelen = sizeof(taddr_v4);
-    }
-
-    union {
-      char buf[std::max(CMSG_SPACE(sizeof(struct in_pktinfo)), CMSG_SPACE(sizeof(struct in6_pktinfo)))];
-      struct cmsghdr alignment;
-    } cmbuf {};
-
-    socklen_t cmbuflen = 0;
-
-    msg.msg_control = cmbuf.buf;
-    msg.msg_controllen = sizeof(cmbuf.buf);
-
-    auto pktinfo_cm = CMSG_FIRSTHDR(&msg);
-    if (send_info.source_address.is_v6()) {
-      struct in6_pktinfo pktInfo {};
-
-      struct sockaddr_in6 saddr_v6 = to_sockaddr(send_info.source_address.to_v6(), 0);
-      pktInfo.ipi6_addr = saddr_v6.sin6_addr;
-      pktInfo.ipi6_ifindex = 0;
-
-      cmbuflen += CMSG_SPACE(sizeof(pktInfo));
-
-      pktinfo_cm->cmsg_level = IPPROTO_IPV6;
-      pktinfo_cm->cmsg_type = IPV6_PKTINFO;
-      pktinfo_cm->cmsg_len = CMSG_LEN(sizeof(pktInfo));
-      memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
-    } else {
-      struct in_pktinfo pktInfo {};
-
-      struct sockaddr_in saddr_v4 = to_sockaddr(send_info.source_address.to_v4(), 0);
-      pktInfo.ipi_spec_dst = saddr_v4.sin_addr;
-      pktInfo.ipi_ifindex = 0;
-
-      cmbuflen += CMSG_SPACE(sizeof(pktInfo));
-
-      pktinfo_cm->cmsg_level = IPPROTO_IP;
-      pktinfo_cm->cmsg_type = IP_PKTINFO;
-      pktinfo_cm->cmsg_len = CMSG_LEN(sizeof(pktInfo));
-      memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
-    }
+    const int sockfd = static_cast<int>(send_info.native_socket);
+    prepared_udp_msg_t prepared;
+    prepared.init(send_info.target_address, send_info.target_port, send_info.source_address);
 
     struct iovec iovs[2] = {};
     int iovlen = 0;
-    if (send_info.header) {
-      iovs[iovlen].iov_base = (void *) send_info.header;
+    if (send_info.header && send_info.header_size > 0) {
+      iovs[iovlen].iov_base = const_cast<char *>(send_info.header);
       iovs[iovlen].iov_len = send_info.header_size;
-      iovlen++;
+      ++iovlen;
     }
-    iovs[iovlen].iov_base = (void *) send_info.payload;
+    iovs[iovlen].iov_base = const_cast<char *>(send_info.payload);
     iovs[iovlen].iov_len = send_info.payload_size;
-    iovlen++;
+    ++iovlen;
 
-    msg.msg_iov = iovs;
-    msg.msg_iovlen = iovlen;
+    prepared.msg.msg_iov = iovs;
+    prepared.msg.msg_iovlen = iovlen;
 
-    msg.msg_controllen = cmbuflen;
-
-    auto bytes_sent = sendmsg(sockfd, &msg, 0);
-
-    // If there's no send buffer space, wait for some to be available
-    while (bytes_sent < 0 && errno == EAGAIN) {
-      struct pollfd pfd;
-
-      pfd.fd = sockfd;
-      pfd.events = POLLOUT;
-
-      if (poll(&pfd, 1, -1) != 1) {
-        BOOST_LOG(warning) << "poll() failed: "sv << errno;
-        break;
+    std::chrono::nanoseconds default_budget {std::chrono::milliseconds {2}};
+    auto &enobufs_budget = send_info.enobufs_budget_remaining ? *send_info.enobufs_budget_remaining : default_budget;
+    std::chrono::microseconds backoff_us {200};
+    bool enobufs_exhausted = false;
+    if (!sendmsg_with_retry(sockfd, prepared.msg, enobufs_budget, backoff_us, enobufs_exhausted)) {
+      if (enobufs_exhausted) {
+        macos_telemetry::record_enobufs_drop(1);
       }
-
-      // Try to send again
-      bytes_sent = sendmsg(sockfd, &msg, 0);
-    }
-
-    if (bytes_sent < 0) {
-      BOOST_LOG(warning) << "sendmsg() failed: "sv << errno;
       return false;
     }
 
     return true;
   }
 
-  // We can't track QoS state separately for each destination on this OS,
-  // so we keep a ref count to only disable QoS options when all clients
-  // are disconnected.
-  static std::atomic<int> qos_ref_count = 0;
-
   /**
-   * @brief Owns platform QoS state that is restored during cleanup.
+   * @brief Owns per-socket QoS state that is restored once the last session on that socket exits.
    */
   class qos_t: public deinit_t {
   public:
@@ -481,12 +634,25 @@ namespace platf {
      */
     qos_t(int sockfd, std::vector<std::tuple<int, int, int>> options):
         sockfd(sockfd),
-        options(options) {
-      qos_ref_count++;
+        options(std::move(options)) {
+      auto &reg = qos_registry();
+      std::lock_guard lg {reg.mutex};
+      ++reg.ref_counts[sockfd];
     }
 
     virtual ~qos_t() {
-      if (--qos_ref_count == 0) {
+      bool should_reset = false;
+      {
+        auto &reg = qos_registry();
+        std::lock_guard lg {reg.mutex};
+        if (auto it = reg.ref_counts.find(sockfd); it != reg.ref_counts.end()) {
+          if (--it->second <= 0) {
+            reg.ref_counts.erase(it);
+            should_reset = true;
+          }
+        }
+      }
+      if (should_reset) {
         for (const auto &tuple : options) {
           auto reset_val = std::get<2>(tuple);
           if (setsockopt(sockfd, std::get<0>(tuple), std::get<1>(tuple), &reset_val, sizeof(reset_val)) < 0) {
@@ -562,8 +728,8 @@ namespace platf {
         dscp <<= 2;
 
         if (setsockopt(sockfd, level, option, &dscp, sizeof(dscp)) == 0) {
-          // Reset TOS to -1 when QoS is disabled
-          reset_options.emplace_back(std::make_tuple(level, option, -1));
+          // Reset TOS/TCLASS to 0 (Best Effort; macOS rejects -1 for IP_TOS with EINVAL).
+          reset_options.emplace_back(std::make_tuple(level, option, 0));
         } else {
           BOOST_LOG(error) << "Failed to set TOS/TCLASS: "sv << errno;
         }
@@ -588,7 +754,7 @@ namespace platf {
   class macos_high_precision_timer: public high_precision_timer {
   public:
     void sleep_for(const std::chrono::nanoseconds &duration) override {
-      std::this_thread::sleep_for(duration);
+      mach_sleep_for(duration);
     }
 
     /**

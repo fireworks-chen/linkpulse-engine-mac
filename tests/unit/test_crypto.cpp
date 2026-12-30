@@ -101,3 +101,32 @@ TEST(CryptoTest, CertificateChainRequiresExactPairedIdentity) {
   EXPECT_EQ(certificate_chain.verify(paired_certificate.get()), nullptr);
   EXPECT_NE(certificate_chain.verify(derived_certificate.get()), nullptr);
 }
+
+TEST(CryptoTest, GcmDecryptAndCbcEncryptReturnNegativeOnCipherInitError) {
+  crypto::aes_t key(16, 0x42);
+  crypto::aes_t iv(12, 0x11);
+
+  // Verify GCM round-trip succeeds and corrupted/short/uninitialized paths fail with < 0 (never 0/false).
+  crypto::cipher::gcm_t gcm {key, false};
+  std::string plaintext_in = "linkpulse-gcm-test-payload";
+  std::vector<std::uint8_t> tagged(crypto::cipher::tag_size + plaintext_in.size());
+  const int enc_len = gcm.encrypt(plaintext_in, tagged.data(), &iv);
+  ASSERT_EQ(enc_len, static_cast<int>(plaintext_in.size()));
+
+  std::vector<std::uint8_t> decrypted;
+  ASSERT_EQ(gcm.decrypt({reinterpret_cast<const char *>(tagged.data()), tagged.size()}, decrypted, &iv), 0);
+  EXPECT_EQ(std::string(decrypted.begin(), decrypted.end()), plaintext_in);
+
+  // Reset internal EVP_CIPHER_CTX to an uninitialized state so EVP_DecryptInit_ex(..., nullptr, ...) fails:
+  // must return -1 (not false/0 which callers treat as success).
+  EVP_CIPHER_CTX_reset(gcm.decrypt_ctx.get());
+  EXPECT_LT(gcm.decrypt({reinterpret_cast<const char *>(tagged.data()), tagged.size()}, decrypted, &iv), 0);
+
+  // Same for CBC encrypt when the cached cipher context is reset.
+  crypto::aes_t cbc_iv(16, 0x22);
+  crypto::cipher::cbc_t cbc {key, true};
+  std::vector<std::uint8_t> cbc_out(crypto::cipher::round_to_pkcs7_padded(plaintext_in.size()) + 16);
+  ASSERT_GT(cbc.encrypt(plaintext_in, cbc_out.data(), &cbc_iv), 0);
+  EVP_CIPHER_CTX_reset(cbc.encrypt_ctx.get());
+  EXPECT_LT(cbc.encrypt(plaintext_in, cbc_out.data(), &cbc_iv), 0);
+}
